@@ -1,0 +1,69 @@
+name: TEP reproducible checkpoint observer distribution candidate
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'tools/**'
+      - 'deploy/**'
+      - 'requirements-rc1.txt'
+      - '.github/workflows/mainnet-observer-candidate.yml'
+  push:
+    branches: [runtime/mainnet-checkpoint-observer, main]
+    paths:
+      - 'src/**'
+      - 'tools/**'
+      - 'deploy/**'
+      - 'requirements-rc1.txt'
+      - '.github/workflows/mainnet-observer-candidate.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Reproduce and inspect the exact candidate
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          bash tools/build_observer_candidate.sh "$SOURCE_SHA" candidate
+          bash tools/build_observer_candidate.sh "$SOURCE_SHA" second
+          cmp candidate/tep-v1.0.1-mainnet-observer-bundle.tar.gz second/tep-v1.0.1-mainnet-observer-bundle.tar.gz
+          (cd candidate && sha256sum -c SHA256SUMS)
+          python3 tools/verify_observer_candidate.py candidate/tep-v1.0.1-mainnet-observer-bundle.tar.gz "$SOURCE_SHA"
+          cp candidate/tep-v1.0.1-mainnet-observer-bundle.tar.gz tampered.tar.gz
+          printf X >> tampered.tar.gz
+          if python3 tools/verify_observer_candidate.py tampered.tar.gz "$SOURCE_SHA"; then exit 1; fi
+          if python3 tools/verify_observer_candidate.py candidate/tep-v1.0.1-mainnet-observer-bundle.tar.gz 0000000000000000000000000000000000000000; then exit 1; fi
+          mkdir unpacked
+          tar -xzf candidate/tep-v1.0.1-mainnet-observer-bundle.tar.gz -C unpacked
+          mkdir runtime
+          tar -xzf unpacked/tep-v1.0.1-mainnet-observer.tar.gz -C runtime
+          python -m pip install -r runtime/requirements-rc1.txt
+          PYTHONPATH=runtime/src python -m hashburst_tep.mainnet_observer --help
+      - uses: actions/attest-build-provenance@v3
+        if: github.event_name == 'push'
+        with:
+          subject-path: candidate/tep-v1.0.1-mainnet-observer-bundle.tar.gz
+      - uses: actions/attest-sbom@v3
+        if: github.event_name == 'push'
+        with:
+          subject-path: candidate/tep-v1.0.1-mainnet-observer-bundle.tar.gz
+          sbom-path: unpacked/sbom.spdx.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tep-mainnet-observer-candidate
+          path: candidate/
+          if-no-files-found: error
