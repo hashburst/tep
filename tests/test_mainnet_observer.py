@@ -13,6 +13,9 @@ from hashlib import sha256
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
+SOURCE_ROOT = str(Path(__file__).resolve().parents[1] / "src")
+sys.path.insert(0, SOURCE_ROOT)
+
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from hashburst_tep.checkpoint import Checkpoint
@@ -159,7 +162,8 @@ class ObserverTests(unittest.TestCase):
                 "--checkpoint-id", self.cid, "--port", str(port)]
         url = f"http://127.0.0.1:{port}/health"
         def start():
-            proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                    env={**os.environ, "PYTHONPATH": SOURCE_ROOT})
             try:
                 for _ in range(100):
                     if proc.poll() is not None:
