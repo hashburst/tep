@@ -67,3 +67,21 @@ substitution for the existing deployed transport.
 The tests use generated lab keys and independently pinned synthetic evidence.
 They verify real process lifecycle and negative cryptographic cases, not
 mainnet peer admission or live federation.
+
+## Distribution candidate
+
+The separate candidate name is `1.0.1-mainnet-observer`; this is not a
+published release or a live-federation claim. It does not replace the
+`v1.0.0-mainnet` tag or its assets. The candidate workflow builds twice
+from the exact SHA, checks byte reproducibility, validates the manifest,
+SBOM and internal provenance, and uploads a non-deploying artifact. The
+SPDX timestamp is the source commit time for reproducibility. The push
+workflow also creates GitHub OIDC build and SBOM attestations.
+
+Before any release publication or installer admission, independently
+verify the bundle's GitHub attestation (repository, workflow and source
+commit), SHA256, internal bindings and approved source SHA. The internal
+verifier is not a substitute for signature or provenance attestation
+verification. Rebuilding on the merged main SHA and validating its CI
+and attestation are required. No workflow in this increment creates a tag,
+publishes a release, connects to a federation or activates a service.
