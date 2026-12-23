@@ -11,6 +11,7 @@ import json
 import os
 import secrets
 import stat
+import tempfile
 import time
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -20,7 +21,9 @@ from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler, Requ
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from .block import AcceptedBlock
 from .checkpoint import atomic_write, decode_checkpoint
+from .federation import QuorumCertificate
 from .encoding import dumps, loads
 from .ledger import block_id
 from .mainnet_observer import verify_evidence, _hex, _keys, _unique_pairs
@@ -74,6 +77,7 @@ class Trust:
         self.pins = pins
         self.initial = self.evidence(evidence, pins[2], pins[0])
         obj = parse(evidence, MAX_EVIDENCE)
+        self.genesis_record = canonical(obj["genesis"])
         self.network = self.initial.network_id.hex()
         self.genesis = pins[1]
         self.vdf_suite = obj["genesis"]["vdf"]["suite"].encode("ascii")
@@ -262,6 +266,71 @@ class State:
                     scope="loopback_test" if loopback_test else "initial_set_checkpoint_following")
     def close(self):
         self.lock.close()
+
+def export_finalized_candidate(trust, *, prior_evidence, prior_receipt, finalized_receipt,
+                               block, qc, destination, public_export_authorized=False):
+    """Bridge the canonical finalizer receipt to a public checkpoint candidate.
+
+    This is deliberately an empty-record block export contract. Nonempty
+    records must not leave the ledger until a public-data policy is verified.
+    Caller supplies the locally retained predecessor and current finality
+    receipts from the native finalizer. No finality is created here.
+    """
+    require(public_export_authorized is True, "explicit public export authorization required")
+    require(isinstance(block, AcceptedBlock) and isinstance(qc, QuorumCertificate),
+            "native accepted block and QC required")
+    require(not block.records, "nonempty ledger records require a reviewed public-data policy")
+    old = trust.evidence(prior_evidence)
+    require(old.count >= trust.initial.count and
+            (old.count != trust.initial.count or old == trust.initial),
+            "predecessor below or conflicts with independent trust anchor")
+    prior_raw = read_regular(prior_receipt, 4096, True)
+    current_raw = read_regular(finalized_receipt, 4096, True)
+    require(prior_raw == old.checkpoint_id() + old.encode(), "native predecessor receipt mismatch")
+    require(len(current_raw)>32, "native finalized receipt truncated")
+    cp = decode_checkpoint(current_raw[32:])
+    require(current_raw == cp.checkpoint_id() + cp.encode() and cp.count == old.count+1 and
+            cp.block_id == block.block_id and cp.h == block.h and
+            cp.quorum_certificate_digest == qc.digest(), "native finalized receipt mismatch")
+    evidence = canonical(dict(schema="hb-tep-mainnet-observer-evidence-v1",
+        genesis=parse(trust.genesis_record), checkpoint=cp.encode().hex(),
+        qc=dict(validator_set_version=qc.validator_set_version,
+                validator_set_digest=qc.validator_set_digest.hex(), network_id=qc.network_id.hex(),
+                count=qc.count, block_id=qc.block_id.hex(),
+                votes=[dict(id=v.validator_id.hex(), signature=v.signature.hex())
+                       for v in sorted(qc.votes,key=lambda v:v.validator_id)])))
+    candidate = dict(schema=CANDIDATE_SCHEMA, parent_checkpoint_id=old.checkpoint_id().hex(),
+                     evidence=evidence.hex(), block=dumps([block.header,block.records]).hex())
+    require(trust.candidate(candidate,old,trust.request(old)) == cp,
+            "candidate differs from canonical finalized checkpoint")
+    raw=canonical(candidate)
+    require(len(raw)<=MAX_MESSAGE,"candidate size limit")
+    target=Path(destination)
+    parent=target.parent.lstat()
+    require(target.is_absolute() and target.parent.resolve()==target.parent and
+            stat.S_ISDIR(parent.st_mode) and parent.st_uid==os.geteuid() and
+            stat.S_IMODE(parent.st_mode)==0o700,"private owner-controlled export directory required")
+    require(target.name == cp.checkpoint_id().hex()+".json", "checkpoint-addressed export name required")
+    # The finalizer owns its state. A concurrent advance must fail closed;
+    # a publisher will independently recheck the currently finalized receipt.
+    require(read_regular(prior_receipt,4096,True)==prior_raw and
+            read_regular(finalized_receipt,4096,True)==current_raw,"finality changed during export")
+    if target.exists() or target.is_symlink():
+        require(read_regular(target,MAX_MESSAGE,True)==raw,"conflicting immutable candidate")
+        return target
+    fd,tmp=tempfile.mkstemp(prefix=".candidate-",dir=target.parent)
+    try:
+        with os.fdopen(fd,"wb") as stream:
+            stream.write(raw); stream.flush(); os.fsync(stream.fileno())
+        # Atomic no-overwrite publication; a concurrent writer is an error.
+        os.link(tmp,target,follow_symlinks=False)
+        dfd=os.open(target.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try: os.fsync(dfd)
+        finally: os.close(dfd)
+    finally:
+        os.unlink(tmp)
+    return target
+
 
 class Publisher:
     """Respond only from locally persisted finality; never accepts a block or vote."""
