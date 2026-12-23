@@ -12,8 +12,11 @@ import unittest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PrivateFormat, PublicFormat, NoEncryption
 from hashburst_tep import mainnet_live as live
+from hashburst_tep.block import AcceptedBlock
 from hashburst_tep.checkpoint import Checkpoint
-from hashburst_tep.encoding import dumps
+from hashburst_tep.finalizer import finalize_verified_block
+from hashburst_tep.recovery import persist_finalized
+from hashburst_tep.encoding import dumps, loads
 from hashburst_tep.enrollment import EnrollmentCertificate, sign_certificate
 from hashburst_tep.federation import Validator, ValidatorSet, QuorumCertificate, FinalityVote
 from hashburst_tep.federation_admission import FederationAdmission
@@ -154,6 +157,55 @@ class LiveTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"journal changed"): state.poll({},True)
         finally: state.close()
         with self.assertRaises(ValueError): live.State(self.root/"state",self.trust)
+
+    def native_export_inputs(self):
+        header,records=loads(bytes.fromhex(self.candidate["block"]))
+        block=AcceptedBlock(tuple(header),tuple(records),b"synthetic-proof",self.new.block_id,self.new.h)
+        unsigned=QuorumCertificate(self.vs.version,self.vs.digest(),self.genesis.network_id,
+                                   self.new.count,self.new.block_id,())
+        qc=replace(unsigned,votes=tuple(FinalityVote(v.validator_id,key.sign(unsigned.message()))
+                      for v,key in zip(self.vs.validators[:3],self.keys[:3])))
+        prior=self.root/"prior.bin"; fin=self.root/"native-finality.bin"
+        persist_finalized(prior,self.old)
+        receipt=finalize_verified_block(fin,network_id=self.genesis.network_id,block=block,
+                              vdf_params_hash=self.genesis.vdf.digest(),validator_set=self.vs,qc=qc)
+        self.assertEqual(receipt.checkpoint,self.new)
+        return dict(prior_evidence=self.old_raw,prior_receipt=prior,finalized_receipt=fin,
+                    block=block,qc=qc,destination=self.root/(self.new.checkpoint_id().hex()+".json"),
+                    public_export_authorized=True)
+
+    def test_native_finalizer_export_to_publisher(self):
+        args=self.native_export_inputs()
+        original=args["finalized_receipt"].read_bytes()
+        path=live.export_finalized_candidate(self.trust,**args)
+        self.assertEqual(path.read_bytes(),live.canonical(self.candidate))
+        inode=path.stat().st_ino
+        self.assertEqual(live.export_finalized_candidate(self.trust,**args),path)
+        self.assertEqual(path.stat().st_ino,inode)
+        self.assertEqual(args["finalized_receipt"].read_bytes(),original)
+        key=self.root/"key"; key.write_bytes(self.keys[0].private_bytes(Encoding.Raw,PrivateFormat.Raw,NoEncryption())); key.chmod(0o600)
+        vid=self.vs.validators[0].validator_id.hex()
+        publisher=live.Publisher(self.trust,path,args["finalized_receipt"],vid,key)
+        req=self.trust.request(self.old)
+        reply=publisher.reply(req)
+        self.assertEqual(self.trust.verify_reply(req,reply),vid)
+        self.assertEqual(self.trust.candidate(reply["candidate"],self.old,req),self.new)
+
+    def test_native_finalizer_export_negative_and_conflict(self):
+        args=self.native_export_inputs()
+        for overrides in (dict(public_export_authorized=False),
+                          dict(public_export_authorized=1),
+                          dict(block=replace(args["block"],records=((b"private",b"x"*32,b"secret"),))),
+                          dict(qc=replace(args["qc"],votes=())),
+                          dict(prior_receipt=args["finalized_receipt"]),
+                          dict(destination=self.root/"not-content-addressed.json")):
+            with self.assertRaises((ValueError,TypeError)):
+                live.export_finalized_candidate(self.trust,**dict(args,**overrides))
+            self.assertFalse(args["destination"].exists())
+        args["destination"].write_bytes(b"other"); args["destination"].chmod(0o600)
+        with self.assertRaisesRegex(ValueError,"conflicting immutable"):
+            live.export_finalized_candidate(self.trust,**args)
+        self.assertEqual(args["destination"].read_bytes(),b"other")
 
     def test_admission_fails_closed_for_invalid_certificate(self):
         controller=Ed25519PrivateKey.generate()
