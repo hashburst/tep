@@ -67,6 +67,24 @@ receipt and same-head restart tests. These are software-contract tests only.
 `fresh_checkpoint_quorum_verified` is scoped to the pinned initial set;
 `live_federation_verified=false`, `validator_active=false` and
 `production_activation=false` remain explicit. Actual authorized validator
-publishers, governed current membership, TLS endpoints, real finalizer export,
+publishers, governed current membership, TLS endpoints, operational finalizer integration,
 network/partition evidence, deployment and HVM-connected acceptance must
 precede any promotion. No production service is enabled by this change.
+
+## Native finalizer export bridge
+
+`export_finalized_candidate` in `mainnet_live` accepts a native `AcceptedBlock`,
+`QuorumCertificate`, prior public evidence, and two native finalizer receipt
+files (checkpoint ID plus canonical checkpoint bytes). It independently checks
+the signed QC, pinned genesis, predecessor receipt, block linkage and current
+receipt, then writes a checkpoint-addressed, owner-only candidate atomically
+without overwriting an existing candidate or altering native finality. Exact
+retries are idempotent. Explicit public-export authorization is required.
+
+This increment exports **empty-record blocks only**; a nonempty ledger record
+may contain protected material and is rejected pending a reviewed public-data
+contract. The finalizer-to-publisher bridge is exercised using the native
+`finalize_verified_block` and synthetic accepted block/QC inputs. It does not
+run VDF evaluation, authorize validator deployment, or prove live federation.
+Production wiring of the approved export hook and candidate selection against
+actual continuously finalized blocks remains an operational acceptance gate.
