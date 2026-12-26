@@ -1,0 +1,32 @@
+name: TEP live checkpoint transport contract
+on:
+  pull_request:
+    paths:
+      - "src/hashburst_tep/mainnet_live.py"
+      - "src/hashburst_tep/federation_admission.py"
+      - "tests/test_mainnet_live.py"
+      - ".github/workflows/mainnet-live-checkpoint-ci.yml"
+  push:
+    branches: [runtime/mainnet-live-checkpoint]
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements-rc1.txt
+      - env:
+          PYTHONPATH: src
+        run: |
+          python -B -m unittest discover -s tests -p 'test_mainnet_live.py' -v
+          python -B -m unittest discover -s tests -p 'test_mainnet_observer.py' -v
+          echo TEP_SYNTHETIC_LIVE_CHECKPOINT_TRANSPORT=PASS
+          echo TEP_LIVE_MAINNET_FEDERATION=NOT_TESTED
+          echo PRODUCTION_ACTIVATION=NO

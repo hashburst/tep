@@ -15,7 +15,14 @@ class FederationAdmission:
         if len(node_id)!=32 or len(public_key)!=32 or len(presented_genesis_id)!=32:raise ValueError("invalid federation identity")
         if presented_genesis_id!=self.genesis_id:raise ValueError("foreign genesis rejected")
         if certificate is None:raise ValueError("non-enrolled node rejected")
-        verify_certificate(certificate,self.controller_public_key,self.now)
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        controller=self.controller_public_key
+        if isinstance(controller,bytes) and len(controller)==32:
+            controller=Ed25519PublicKey.from_public_bytes(controller)
+        if not isinstance(controller,Ed25519PublicKey):
+            raise ValueError("invalid controller trust anchor")
+        if not verify_certificate(certificate,controller,self.now,expected_network_id=self.network_id):
+            raise ValueError("invalid or expired enrollment certificate")
         if certificate.network_id!=self.network_id or certificate.node_id!=node_id or certificate.node_public_key!=public_key:raise ValueError("enrollment identity mismatch")
         member=next((m for m in self.governance.members if m.validator_id==node_id),None)
         if member is None or member.state!=ACTIVE or member.public_key!=public_key:raise ValueError("unauthorized validator rejected")
