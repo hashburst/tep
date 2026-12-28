@@ -13,6 +13,7 @@ from . import mainnet_live as live
 from .discovery import SignedReachability, ReachabilityStatement
 from .identity import PeerIdentity
 from .ledger_discovery import LiveDirectory, MAX_REGISTRY
+from .ledger_discovery_broker import private_parent, same_user
 
 
 class Broker:
@@ -22,12 +23,13 @@ class Broker:
                      "absolute private broker socket required")
 
     def exchange(self, request):
-        meta = self.path.lstat()
-        live.require(stat.S_ISSOCK(meta.st_mode) and meta.st_uid in (0, os.geteuid())
-                     and not meta.st_mode & 0o007, "untrusted broker socket")
+        meta = private_parent(self.path).lstat()
+        live.require(stat.S_ISSOCK(meta.st_mode) and meta.st_uid == os.geteuid()
+                     and stat.S_IMODE(meta.st_mode) == 0o600, "untrusted broker socket")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(4)
             s.connect(str(self.path))
+            same_user(s)
             s.sendall(live.canonical(request)+b'\n')
             with s.makefile('rb') as f:
                 maximum = MAX_REGISTRY*3
