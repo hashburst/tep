@@ -67,6 +67,37 @@ def _commitment(state, publisher):
     return selected
 
 
+def check_export_review(review, candidate_bytes, checkpoint):
+    """Validate an explicit export review. No automatic selection of a publisher.
+
+    The caller must receive the digest and publisher from an independent
+    authorized reviewer. This function confers no authority on a peer.
+    """
+    from hashlib import sha256
+    live.require(type(review) is dict and set(review) == {
+        "candidate_sha256", "publisher", "registry_bytes"
+    }, "invalid registry export review")
+    digest, publisher, snapshot = (review["candidate_sha256"], review["publisher"],
+                                    review["registry_bytes"])
+    live.require(type(digest) is str and digest == sha256(candidate_bytes).hexdigest(),
+                 "candidate not approved for export")
+    live.require(type(publisher) is PeerIdentity and any(publisher.signing_public_key)
+                 and any(publisher.transport_public_key), "reviewed publisher required")
+    candidate = live.parse(candidate_bytes, live.MAX_MESSAGE)
+    header, records = loads(bytes.fromhex(candidate["block"]))
+    live.require(len(records) == 1, "exactly one public registry commitment required")
+    fields, rid, protection = records[0]
+    live.require(type(fields) is list and len(fields) == 8 and
+                 fields[:3] == [2, publisher.identity_id(), TOPIC], "unexpected registry sender or topic")
+    core = WindowRecordCore(*fields[1:])
+    live.require(core.prior_block_id == header[3] and rid == core.record_id()
+                 and verify_sign1_ed25519(protection, publisher.signing_public_key, core.encode()),
+                 "invalid registry commitment")
+    live.require(registry_digest(checkpoint.network_id, snapshot) == core.payload_digest,
+                 "uncommitted registry payload")
+    live.require(load_registry_bytes(snapshot).network_id == checkpoint.network_id, "foreign registry")
+
+
 class LiveDirectory:
     """Feed from enrolled operators only. One writer, immutable replies, no static fallback.
 

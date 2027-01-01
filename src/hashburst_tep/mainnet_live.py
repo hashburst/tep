@@ -268,18 +268,21 @@ class State:
         self.lock.close()
 
 def export_finalized_candidate(trust, *, prior_evidence, prior_receipt, finalized_receipt,
-                               block, qc, destination, public_export_authorized=False):
-    """Bridge the canonical finalizer receipt to a public checkpoint candidate.
+                               block, qc, destination, public_export_authorized=False,
+                               registry_review=None):
+    """Export a native finality receipt, empty records only by default.
 
-    This is deliberately an empty-record block export contract. Nonempty
-    records must not leave the ledger until a public-data policy is verified.
-    Caller supplies the locally retained predecessor and current finality
-    receipts from the native finalizer. No finality is created here.
+    A single registry commitment additionally requires a separately reviewed
+    exact-candidate digest, publisher identity and matching registry bytes.
+    No registry snapshot or private record is added to the export.
     """
     require(public_export_authorized is True, "explicit public export authorization required")
     require(isinstance(block, AcceptedBlock) and isinstance(qc, QuorumCertificate),
             "native accepted block and QC required")
-    require(not block.records, "nonempty ledger records require a reviewed public-data policy")
+    if registry_review is None:
+        require(not block.records, "nonempty ledger records require a reviewed public-data policy")
+    else:
+        require(len(block.records) == 1, "review requires one registry commitment")
     old = trust.evidence(prior_evidence)
     require(old.count >= trust.initial.count and
             (old.count != trust.initial.count or old == trust.initial),
@@ -305,6 +308,13 @@ def export_finalized_candidate(trust, *, prior_evidence, prior_receipt, finalize
             "candidate differs from canonical finalized checkpoint")
     raw=canonical(candidate)
     require(len(raw)<=MAX_MESSAGE,"candidate size limit")
+    if registry_review is not None:
+        # Validate the exact immutable bytes about to be written. A caller
+        # cannot substitute its own validator function or mutable record.
+        from .ledger_discovery import check_export_review
+        check_export_review(registry_review, raw, cp)
+    else:
+        require(not loads(bytes.fromhex(candidate["block"]))[1], "empty record export required")
     target=Path(destination)
     parent=target.parent.lstat()
     require(target.is_absolute() and target.parent.resolve()==target.parent and
