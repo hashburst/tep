@@ -111,14 +111,21 @@ class LiveDirectory:
         live.require(isinstance(state, live.State), "canonical follower required")
         live.require(isinstance(publisher, PeerIdentity) and any(publisher.signing_public_key),
                      "independent registry authority required")
-        self.state = state
         self.publisher = publisher
+        self._initialize(state, publisher.identity_id().hex(), read_snapshot, challenge)
+
+    def _select(self):
+        return _commitment(self.state, self.publisher)
+
+    def _initialize(self, state, scope, read_snapshot, challenge):
+        live.require(isinstance(state, live.State), "canonical follower required")
+        self.state = state
         self.read_snapshot = read_snapshot
         self.challenge = challenge
         self._lock = threading.Lock()
         self._snapshot = None
         self._path = state.directory / "discovery-sequences.json"
-        self._origin = [state.trust.genesis, publisher.identity_id().hex()]
+        self._origin = [state.trust.genesis, scope]
         self._sequences = {}
         if self._path.exists() or self._path.is_symlink():
             raw = live.read_regular(self._path, MAX_REGISTRY, True)
@@ -137,7 +144,7 @@ class LiveDirectory:
             result = self.state.poll(endpoints, loopback_test=loopback_test)
             live.require(result["fresh_checkpoint_quorum_verified"], "checkpoint unavailable")
             cp = self.state.anchor
-            core = _commitment(self.state, self.publisher)
+            core = self._select()
             raw = self.read_snapshot(core.payload_digest)
             live.require(registry_digest(cp.network_id, raw) == core.payload_digest,
                          "uncommitted registry payload")
