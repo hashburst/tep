@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
 import unittest
 from contextlib import ExitStack
 from dataclasses import replace
@@ -41,22 +42,59 @@ class Mesh:
         self.sock, self.index = sock,index
         self.endpoints = [('127.0.0.1', row[0]) for row in info]
         self.pending = {}
+        self.delivered = set()
+        self.condition = threading.Condition()
+        self.stop = threading.Event()
+        self.dropped = False
+        self.sock.settimeout(0.1)
+        self.thread = threading.Thread(target=self._pump,daemon=True)
+        self.thread.start()
 
-    def send(self, tag, body, receivers=ALL):
-        for i in receivers:
-            value = body(i) if callable(body) else body
-            self.sock.sendto(live.canonical([tag,value]),self.endpoints[i])
+    def close(self):
+        self.stop.set()
+        self.thread.join(1)
 
-    def receive(self, tag, senders=ALL):
-        group = self.pending.setdefault(tag,{})
-        while not all(i in group for i in senders):
-            buf, addr = self.sock.recvfrom(65535)
+    def _pump(self):
+        while not self.stop.is_set():
+            try:
+                buf, addr = self.sock.recvfrom(65535)
+            except socket.timeout:
+                continue
             if addr not in self.endpoints:
                 continue
             label, body = live.parse(buf)
             index = self.endpoints.index(addr)
-            self.pending.setdefault(label,{})[index] = body
-        return [group[i] for i in senders]
+            with self.condition:
+                if label == 'delivered':
+                    self.delivered.add((body,index))
+                else:
+                    # Deliberately lose the first seed datagram on one link.
+                    if self.index == 0 and index == 1 and label == 'initial' and not self.dropped:
+                        self.dropped = True
+                        continue
+                    self.pending.setdefault(label,{}).setdefault(index,body)
+                    self.sock.sendto(live.canonical(['delivered',label]),addr)
+                self.condition.notify_all()
+
+    def send(self, tag, body, receivers=ALL):
+        packets = {i:live.canonical([tag,body(i) if callable(body) else body]) for i in receivers}
+        with self.condition:
+            for attempt in range(24):
+                missing = [i for i in packets if (tag,i) not in self.delivered]
+                if not missing:
+                    return
+                for i in missing:
+                    self.sock.sendto(packets[i], self.endpoints[i])
+                if self.condition.wait_for(lambda: all((tag,i) in self.delivered for i in packets),0.25):
+                    return
+            raise TimeoutError((self.index,tag,'delivery',missing))
+
+    def receive(self, tag, senders=ALL):
+        with self.condition:
+            group = self.pending.setdefault(tag,{})
+            if not self.condition.wait_for(lambda: all(i in group for i in senders),25):
+                raise TimeoutError((self.index,tag,'missing',[i for i in senders if i not in group]))
+            return [group[i] for i in senders]
 
 
 def seed(mesh, vals, key, root):
@@ -90,14 +128,16 @@ def worker(index):
         os.umask(0o077)
         sock=stack.enter_context(socket.socket(socket.AF_INET,socket.SOCK_DGRAM))
         sock.bind(('127.0.0.1',0))
-        sock.settimeout(25)
         key=Ed25519PrivateKey.generate()
         atomic_write(root/'ephemeral',key.private_bytes_raw())
         print(json.dumps([sock.getsockname()[1],key.public_key().public_bytes_raw().hex()]),flush=True)
         info=json.loads(input())
         mesh=Mesh(sock,index,info)
         vals=tuple(Validator(bytes([i+1])*32,bytes.fromhex(row[1])) for i,row in enumerate(info))
+        stack.callback(mesh.close)
         vs,raw,trust=seed(mesh,vals,key,root)
+        if index == 0:
+            case.assertTrue(mesh.dropped)
         stack.enter_context(patch.object(rt,'G4',trust.genesis))
         stack.enter_context(patch.object(rt,'SET',vs.digest().hex()))
         directory=root/'local'
@@ -218,16 +258,15 @@ class PeerMeshTests(unittest.TestCase):
             for proc in peers:
                 proc.stdin.write(json.dumps(info)+'\n')
                 proc.stdin.flush()
-            results=[]
-            for proc in peers:
-                out,err=proc.communicate(timeout=70)
-                self.assertEqual(proc.returncode,0,err)
-                results.append(json.loads(out))
+            logs=[proc.communicate(timeout=70) for proc in peers]
+            failures=[(i,err) for i,(_,err) in enumerate(logs) if peers[i].returncode]
+            self.assertFalse(failures, failures)
+            results=[json.loads(out) for out,_ in logs]
             for history in results:
                 self.assertEqual(history,results[0])
                 self.assertEqual(history[1]['predecessor'],history[0]['checkpoint'])
                 self.assertEqual(len(history[1]['validators']),4)
-            print('R7C6_ISOLATED_UDP_PEERS=4 SPLIT_2_2=BLOCKED QC=3/4 REJOIN=1 '
+            print('R7C6_ISOLATED_UDP_PEERS=4 LOSS_RECOVERED=1 SPLIT_2_2=BLOCKED QC=3/4 REJOIN=1 '
                   'REOPENED=4/4 SUCCESSORS=2 MATCH=4/4 PRODUCTION=UNVERIFIED',flush=True)
 
 
