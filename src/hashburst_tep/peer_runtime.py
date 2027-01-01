@@ -66,6 +66,8 @@ class PeerLedger:
     The caller retains its own durable head and supplies it on every reopen.
     Never elect a leader or silently substitute an earlier checkpoint on failure.
     """
+    journal_profile = None
+
     def __init__(self, directory, trust, prior_evidence, prior_receipt, *, expected_head):
         self._mutex = RLock()
         self.root = Path(directory)
@@ -100,8 +102,11 @@ class PeerLedger:
         self.engine = LedgerOrchestrator(network_id=self.anchor.network_id,
             vdf_params_hash=self.anchor.vdf_params_hash, vdf_suite=self.trust.vdf_suite,
             iterations=cfg['iterations'], adapter=CGWesoV1(), validator_set=vs)
-        manifest = live.canonical(dict(genesis=G4, initial=self.anchor.checkpoint_id().hex(),
-            members={i:k.hex() for i,k in self.trust.members.items()}, version=1, set_digest=SET))
+        membership = dict(genesis=G4, initial=self.anchor.checkpoint_id().hex(),
+            members={i:k.hex() for i,k in self.trust.members.items()}, version=1, set_digest=SET)
+        if self.journal_profile is not None:
+            membership['journal_profile'] = self.journal_profile
+        manifest = live.canonical(membership)
         policy = self.root/'membership.json'
         if not any(self.root.iterdir()):
             live.require(head == self.anchor.checkpoint_id(), "missing history")
@@ -118,6 +123,7 @@ class PeerLedger:
             live.require(raw == live.canonical(obj) and self.trust.candidate(obj,self.anchor,
                          self.trust.request(self.anchor)) == cp and cp.count == self.anchor.count+1,
                          "invalid retained candidate")
+            self._check_extension(path, self.anchor, cp)
             _, records = loads(bytes.fromhex(obj['block']))
             if records:
                 payload = live.read_regular(path/'registry.bin',4*1024*1024,True)
@@ -152,7 +158,14 @@ class PeerLedger:
                 live.require(registry is None, "unexpected registry")
             return self.engine.prepare(PreviousLedgerState(cp.count,cp.h,cp.block_id),records)
 
+    def _check_extension(self, path, parent, cp):
+        """A basic journal must not silently downgrade a peer-confirmed journal."""
+        live.require(not os.path.lexists(path/'confirmations.bin'), 'peer recovery required')
+
     def commit(self, prepared, votes, *, registry=None):
+        return self._commit(prepared, votes, registry=registry)
+
+    def _commit(self, prepared, votes, *, registry=None, confirmations=None):
         """Recompute CG-WESO locally. A caller cannot inject a different prepared block."""
         with self._mutex:
             p = self.prepare(loads(dumps(prepared.block.records)),registry)
@@ -186,6 +199,9 @@ class PeerLedger:
                     seq = core.sequence
                     atomic_write(stage/'registry.bin',registry)
                 atomic_write(stage/'candidate.json',raw)
+                if confirmations is not None:
+                    atomic_write(stage/'confirmations.bin',confirmations)
+                self._check_extension(stage,self.anchor,cp)
                 _sync(stage)
                 os.rename(stage,target)
                 _sync(self.root)

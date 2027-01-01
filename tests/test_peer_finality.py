@@ -1,0 +1,238 @@
+"""Four isolated Python peers. Only ephemeral localhost UDP and disposable test keys."""
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import ExitStack
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from hashburst_tep import mainnet_live as live, peer_runtime as rt
+from hashburst_tep.anti_equivocation import PersistentVoteLock
+from hashburst_tep.checkpoint import Checkpoint, atomic_write
+from hashburst_tep.federation import FinalityVote, QuorumCertificate, Validator, ValidatorSet
+from hashburst_tep.network_genesis import ProductionGenesis, ConsensusParameters, VDFParameters
+from hashburst_tep.peer_finality import PeerRound, Convergence, FederatedLedger
+from hashburst_tep.recovery import persist_finalized
+
+ALL = (0,1,2,3)
+
+
+def wire(v):
+    return [v.validator_id.hex(), v.signature.hex()]
+
+
+def decode(v):
+    return FinalityVote(*map(bytes.fromhex,v))
+
+
+class Mesh:
+    """The parent only introduces ephemeral ports and public keys."""
+    def __init__(self, sock, index, info):
+        self.sock, self.index = sock,index
+        self.endpoints = [('127.0.0.1', row[0]) for row in info]
+        self.pending = {}
+
+    def send(self, tag, body, receivers=ALL):
+        for i in receivers:
+            value = body(i) if callable(body) else body
+            self.sock.sendto(live.canonical([tag,value]),self.endpoints[i])
+
+    def receive(self, tag, senders=ALL):
+        group = self.pending.setdefault(tag,{})
+        while not all(i in group for i in senders):
+            buf, addr = self.sock.recvfrom(65535)
+            if addr not in self.endpoints:
+                continue
+            label, body = live.parse(buf)
+            index = self.endpoints.index(addr)
+            self.pending.setdefault(label,{})[index] = body
+        return [group[i] for i in senders]
+
+
+def seed(mesh, vals, key, root):
+    """A synthetic pre-existing ledger. Never use a G4 key, G7 fixture or real node."""
+    network = b'S'*32
+    vs = ValidatorSet(1,vals)
+    cfg = VDFParameters(b'CG-WESO-v1',1024,4096)
+    genesis = ProductionGenesis(network,b'C'*32,1,vs,ConsensusParameters(2,3,30),cfg)
+    shell = QuorumCertificate(1,vs.digest(),network,8,b'B'*32,())
+    own = vals[mesh.index].validator_id
+    mesh.send('initial',wire(FinalityVote(own,key.sign(shell.message()))))
+    qc = replace(shell,votes=tuple(map(decode,mesh.receive('initial'))))
+    old = Checkpoint(network,8,b'H'*32,shell.block_id,cfg.digest(),1,qc.digest())
+    obj = dict(schema='hb-tep-mainnet-observer-evidence-v1',
+        genesis=dict(network_id=network.hex(),chain_id=genesis.chain_id.hex(),protocol_version=1,
+            validator_set_version=1,validators=[dict(id=v.validator_id.hex(),public_key=v.public_key.hex()) for v in vals],
+            consensus=dict(numerator=2,denominator=3,max_clock_skew_seconds=30),
+            vdf=dict(suite='CG-WESO-v1',discriminant_bits=1024,iterations=4096)),
+        checkpoint=old.encode().hex(),qc=dict(validator_set_version=1,validator_set_digest=vs.digest().hex(),
+            network_id=network.hex(),count=8,block_id=shell.block_id.hex(),
+            votes=[dict(id=v.validator_id.hex(),signature=v.signature.hex()) for v in qc.votes]))
+    raw = live.canonical(obj)
+    persist_finalized(root/'prior.bin',old)
+    return vs,raw,live.Trust(raw,(sha256(raw).hexdigest(),genesis.genesis_id().hex(),old.checkpoint_id().hex()))
+
+
+def worker(index):
+    case=unittest.TestCase()
+    with ExitStack() as stack:
+        root=Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        os.umask(0o077)
+        sock=stack.enter_context(socket.socket(socket.AF_INET,socket.SOCK_DGRAM))
+        sock.bind(('127.0.0.1',0))
+        sock.settimeout(25)
+        key=Ed25519PrivateKey.generate()
+        atomic_write(root/'ephemeral',key.private_bytes_raw())
+        print(json.dumps([sock.getsockname()[1],key.public_key().public_bytes_raw().hex()]),flush=True)
+        info=json.loads(input())
+        mesh=Mesh(sock,index,info)
+        vals=tuple(Validator(bytes([i+1])*32,bytes.fromhex(row[1])) for i,row in enumerate(info))
+        vs,raw,trust=seed(mesh,vals,key,root)
+        stack.enter_context(patch.object(rt,'G4',trust.genesis))
+        stack.enter_context(patch.object(rt,'SET',vs.digest().hex()))
+        directory=root/'local'
+        directory.mkdir(mode=0o700)
+        def reopen(head):
+            ledger=FederatedLedger(directory,trust,raw,root/'prior.bin',expected_head=head)
+            stack.callback(ledger.close)
+            return ledger
+        ledger=reopen(trust.initial.checkpoint_id())
+        identity=vals[index].validator_id
+        locks=PersistentVoteLock(root/'votes.json')
+        history=[]
+        for height in (9,10):
+            tag=str(height)
+            parent=ledger.anchor
+            rnd=PeerRound(ledger)
+            own=(identity,locks,key.sign)
+            if height == 9:
+                side=(0,1) if index<2 else (2,3)
+                vote=rnd.vote(*own)
+                mesh.send('split',wire(vote),side)
+                half=list(map(decode,mesh.receive('split',side)))
+                with case.assertRaises(ValueError):
+                    rnd.acknowledge(half,*own)
+                with case.assertRaises(ValueError):
+                    rnd.finalize(half,[])
+                case.assertEqual(ledger.anchor,parent)
+                case.assertFalse((directory/('%020d'%height)).exists())
+                ledger.close()
+                ledger=reopen(parent.checkpoint_id())
+                locks=PersistentVoteLock(root/'votes.json')
+                own=(identity,locks,key.sign)
+                rnd=PeerRound(ledger)
+                case.assertEqual(vote,rnd.vote(*own))
+            active=(0,1,2) if height==9 else ALL
+            if index in active:
+                mesh.send(tag+'vote',wire(rnd.vote(*own)),active)
+                votes=list(map(decode,mesh.receive(tag+'vote',active)))
+                chosen=votes[:3] if height==9 else votes[1:]
+                ack=rnd.acknowledge(chosen,*own)
+                if height==10:
+                    with case.assertRaisesRegex(ValueError,'equivocation'):
+                        rnd.acknowledge(votes[:3],*own)
+                mesh.send(tag+'ack',wire(ack),active)
+                acks=list(map(decode,mesh.receive(tag+'ack',active)))
+                if height==10:
+                    with case.assertRaises(InvalidSignature):
+                        rnd.finalize(votes[:3],acks)
+            else:
+                # The fourth peer gets the exact certificate only after the others persisted.
+                bundles=mesh.receive('catchup',active)
+                case.assertEqual(bundles[0],bundles[1])
+                case.assertEqual(bundles[1],bundles[2])
+                chosen,acks=[list(map(decode,rows)) for rows in bundles[0]]
+            with case.assertRaises(ValueError):
+                rnd.finalize(chosen,acks[:2])
+            with case.assertRaises(ValueError):
+                rnd.finalize(chosen,[acks[0]]*3)
+            cp,_=rnd.finalize(chosen,acks)
+            with case.assertRaisesRegex(ValueError,'stale'):
+                rnd.finalize(chosen,acks)
+            ledger.close()
+            ledger=reopen(cp.checkpoint_id())
+            if height==9 and index in active:
+                mesh.send('catchup',[list(map(wire,chosen)),list(map(wire,acks))],(3,))
+            convergence=Convergence(ledger,parent)
+            publisher=live.Publisher(trust,ledger.receipt.parent/'candidate.json',ledger.receipt,
+                                     identity.hex(),root/'ephemeral')
+            mesh.send(tag+'request',convergence.request())
+            requests=mesh.receive(tag+'request')
+            mesh.send(tag+'answer',lambda i:publisher.reply(requests[i]))
+            replies=mesh.receive(tag+'answer')
+            with case.assertRaises(ValueError):
+                convergence.verify(replies[:3])
+            with case.assertRaises(ValueError):
+                convergence.verify(replies[:3]+[replies[0]])
+            with case.assertRaises(ValueError):
+                Convergence(ledger,parent).verify(replies)
+            expired=Convergence(ledger,parent)
+            expired.started=time.monotonic()-31
+            with case.assertRaisesRegex(ValueError,'expired'):
+                expired.verify(replies)
+            result=convergence.verify(replies)
+            case.assertEqual(result['count'],height)
+            with case.assertRaises(ValueError):
+                convergence.verify(replies)
+            history.append(result)
+        proof=ledger.receipt.parent/'confirmations.bin'
+        ledger.close()
+        saved=proof.read_bytes()
+        proof.unlink()
+        with case.assertRaisesRegex(ValueError, 'membership mismatch'):
+            rt.PeerLedger(directory,trust,raw,root/'prior.bin',expected_head=cp.checkpoint_id())
+        with case.assertRaises(FileNotFoundError):
+            reopen(cp.checkpoint_id())
+        altered=bytearray(saved)
+        altered[-1]^=1
+        atomic_write(proof,bytes(altered))
+        with case.assertRaises(InvalidSignature):
+            reopen(cp.checkpoint_id())
+        atomic_write(proof,saved)
+        case.assertEqual(reopen(cp.checkpoint_id()).anchor,cp)
+        print(json.dumps(history),flush=True)
+
+
+class PeerMeshTests(unittest.TestCase):
+    def test_partition_catchup_restart_and_four_peer_finality(self):
+        with ExitStack() as stack:
+            peers=[]
+            for index in ALL:
+                proc=subprocess.Popen([sys.executable,'-B',str(Path(__file__).resolve()),'--worker',str(index)],
+                    stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+                stack.enter_context(proc)
+                stack.callback(proc.kill)
+                peers.append(proc)
+            info=[json.loads(p.stdout.readline()) for p in peers]
+            self.assertEqual(len({k for _,k in info}),4)
+            for proc in peers:
+                proc.stdin.write(json.dumps(info)+'\n')
+                proc.stdin.flush()
+            results=[]
+            for proc in peers:
+                out,err=proc.communicate(timeout=70)
+                self.assertEqual(proc.returncode,0,err)
+                results.append(json.loads(out))
+            for history in results:
+                self.assertEqual(history,results[0])
+                self.assertEqual(history[1]['predecessor'],history[0]['checkpoint'])
+                self.assertEqual(len(history[1]['validators']),4)
+            print('R7C6_ISOLATED_UDP_PEERS=4 SPLIT_2_2=BLOCKED QC=3/4 REJOIN=1 '
+                  'REOPENED=4/4 SUCCESSORS=2 MATCH=4/4 PRODUCTION=UNVERIFIED',flush=True)
+
+
+if __name__=='__main__':
+    if len(sys.argv)==3 and sys.argv[1]=='--worker':
+        worker(int(sys.argv[2]))
+    else:
+        unittest.main()
