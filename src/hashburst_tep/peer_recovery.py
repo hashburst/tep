@@ -58,7 +58,7 @@ def recover(workspace, *, pins, evidence, original_receipt, segments, retained_h
 
     pins = (evidence SHA256, checkpoint ID) from retained local metadata.
     retained_head and target are (height, binary checkpoint ID) pairs.
-    exchange(request) obtains independent signed replies from the four peers.
+    exchange(request) obtains independent signed replies from a quorum of certified peers.
     """
     base = Path(workspace)
     meta = base.lstat()
@@ -133,13 +133,14 @@ def recovery_message(evidence, *, session, plan_sha256):
 
 
 def verify_recovery_review(evidence, *, session, plan_sha256, signatures):
-    """Verify four independent endorsements of a plan. Rechecking is read-only."""
+    """Verify independent quorum endorsements of a plan. Rechecking is read-only."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     message = recovery_message(evidence,session=session,plan_sha256=plan_sha256)
     members = live.parse(evidence)['genesis']['validators']
     keys = {v['id']:bytes.fromhex(v['public_key']) for v in members}
-    live.require(type(signatures) is dict and set(signatures)==set(keys),'all four historical peers required')
-    for vid,key in keys.items():
-        Ed25519PublicKey.from_public_bytes(key).verify(signatures[vid],message)
-    return dict(scope='PLAN_REVIEW_ONLY',signers=sorted(keys),native_history_recovered=False,
+    live.require(type(signatures) is dict and set(signatures)<=set(keys) and
+                 len(signatures)>=2*len(keys)//3+1,'review quorum required')
+    for vid,signature in signatures.items():
+        Ed25519PublicKey.from_public_bytes(keys[vid]).verify(signature,message)
+    return dict(scope='PLAN_REVIEW_ONLY',signers=sorted(signatures),native_history_recovered=False,
                 activation=False,session=session.hex(),plan_sha256=plan_sha256.hex())

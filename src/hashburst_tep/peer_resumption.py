@@ -72,9 +72,9 @@ class Resumption:
         with self.round.ledger._mutex:
             self._check('ready')
             replies = tuple(replies)
-            live.require(len(replies) == 4 and
-                         {v.validator_id.hex() for v in replies} == set(self.round.members),
-                         'four distinct peers required')
+            live.require(len(replies) >= self.round.ledger.trust.threshold and
+                         len({v.validator_id for v in replies}) == len(replies),
+                         'quorum of distinct peers required')
             for reply in replies:
                 _verify(self.round.members, reply, self._message(self.nonce))
             return self._advance('ready', 'vote', self.round.vote)
@@ -82,14 +82,14 @@ class Resumption:
     def acknowledge(self, votes):
         with self.round.ledger._mutex:
             self._check('vote')
-            # All participants select the same certificate regardless of delivery order.
+            # Order one agreed vote bundle. Distinct subsets still require distinct ACKs.
             votes = sorted(votes, key=lambda v: v.validator_id)
-            live.require(len(votes) == 4 and
-                         {v.validator_id.hex() for v in votes} == set(self.round.members),
-                         'four distinct votes required for resumption')
+            live.require(len(votes) >= self.round.ledger.trust.threshold and
+                         len({v.validator_id for v in votes}) == len(votes),
+                         'quorum of distinct votes required for resumption')
             for vote in votes:
                 _verify(self.round.members, vote, self.round.prepared.vote_message)
-            self.votes = tuple(votes[:3])
+            self.votes = tuple(votes[:self.round.ledger.trust.threshold])
             return self._advance('vote', 'ack', self.round.acknowledge, self.votes)
 
     def finalize(self, confirmations):

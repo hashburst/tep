@@ -1,5 +1,7 @@
 # R7-C9 | Distributed recovery under the original G4 membership
 
+> Historical draft. [R7-C12](PEER-QUORUM-R7C12.md) supersedes the four-online requirement with certified quorum.
+
 Draft library and isolated UDP test. No production transport, credential access, service changes or automatic activation.
 
 ## Recovery rule

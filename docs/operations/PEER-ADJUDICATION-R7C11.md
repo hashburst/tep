@@ -1,5 +1,7 @@
 # R7-C11 | G4 history review and first receipt readback
 
+> Historical draft. [R7-C12](PEER-QUORUM-R7C12.md) supersedes the four-online requirement with certified quorum.
+
 Draft public verifier. Production history remains UNKNOWN. No signing service,
 automatic initialization, installation, site admission or activation.
 

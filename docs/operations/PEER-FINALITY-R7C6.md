@@ -1,5 +1,7 @@
 # R7-C6 | Native continuity on four independent peers
 
+> Historical draft. [R7-C12](PEER-QUORUM-R7C12.md) supersedes the four-online requirement with certified quorum.
+
 Review candidate on top of R7-C5. No activation or on-host changes.
 
 ## Entry boundary

@@ -64,7 +64,7 @@ class Repair:
             live.require(reply.validator_id not in seen, 'duplicate peer')
             _verify(self.trust.members, reply, message)
             seen.add(reply.validator_id)
-        live.require(len(seen) == 4, 'four matching retained heads required')
+        live.require(len(seen) >= self.trust.threshold, 'matching retained quorum required')
         p = self.pins
         anchor = self.trust.initial
         live.require(type(original_receipt) is bytes and

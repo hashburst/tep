@@ -121,7 +121,25 @@ def seed(mesh, vals, key, root):
     return vs,raw,live.Trust(raw,(sha256(raw).hexdigest(),genesis.genesis_id().hex(),old.checkpoint_id().hex()))
 
 
+class Subset:
+    """Place an unavailable peer outside both send and receive paths."""
+    def __init__(self, mesh, group):
+        self.mesh, self.group = mesh, group
+        self.index = group.index(mesh.index)
+
+    def send(self, tag, body):
+        payload = (lambda i:body(self.group.index(i))) if callable(body) else body
+        self.mesh.send(tag,payload,self.group)
+
+    def receive(self, tag):
+        return self.mesh.receive(tag,self.group)
+
+
 def first_round(mesh, vals, key, root):
+    if mesh.index == 0:
+        return
+    local_index = mesh.index
+    mesh = Subset(mesh,(1,2,3))
     from hashburst_tep import peer_bootstrap as boot
     from hashburst_tep.anti_equivocation import VoteLockKey
     from hashlib import sha3_256
@@ -136,7 +154,7 @@ def first_round(mesh, vals, key, root):
                consensus=dict(numerator=2,denominator=3,max_clock_skew_seconds=30),
                vdf=dict(suite='CG-WESO-v1',discriminant_bits=1024,iterations=4096))
     raw = live.canonical(obj)
-    me = vals[mesh.index].validator_id
+    me = vals[local_index].validator_id
     def collect(tag, message):
         mesh.send(tag, wire(FinalityVote(me,key.sign(message))))
         rows = list(map(decode,mesh.receive(tag)))
@@ -155,9 +173,9 @@ def first_round(mesh, vals, key, root):
             signatures = collect('history',finding(me).message(session))
             reports = [(finding(sig.validator_id),sig) for sig in signatures]
             status,review = adj.adjudicate(raw,session,reports)
-            case.assertEqual(status,'REVIEW_UNANIMOUS')
-            with case.assertRaisesRegex(ValueError,'four historical'):
-                adj.adjudicate(raw,session,reports[:3])
+            case.assertEqual(status,'REVIEW_QUORUM')
+            with case.assertRaisesRegex(ValueError,'history quorum'):
+                adj.adjudicate(raw,session,reports[:2])
             with case.assertRaisesRegex(ValueError,'duplicate'):
                 adj.adjudicate(raw,session,reports[:3]+reports[:1])
             with case.assertRaises(InvalidSignature):
@@ -177,7 +195,7 @@ def first_round(mesh, vals, key, root):
             boot.intent(raw,session,None)
         declarations = collect('first-intent',boot.intent(*args))
         with case.assertRaisesRegex(ValueError,'distinct'):
-            boot.proposal(*args,declarations[:3])
+            boot.proposal(*args,declarations[:2])
         with case.assertRaises(InvalidSignature):
             boot.proposal(raw,b'R'*32,review,declarations)
         message = boot.proposal(*args,declarations)
@@ -220,7 +238,7 @@ def first_round(mesh, vals, key, root):
                     key.sign(check.message(bytes.fromhex(requests[i]),ledger)))))
                 replies = list(map(decode,mesh.receive('reopen-reply')))
                 result = check.verify(ledger,replies)
-                case.assertEqual(result['peers'],4)
+                case.assertEqual(result['peers'],3)
                 case.assertFalse(result['activation'] or result['admission_151'])
                 with case.assertRaisesRegex(ValueError,'closed'):
                     check.verify(ledger,replies)
@@ -325,7 +343,7 @@ def worker(index):
             mesh.send(tag+'answer',lambda i:publisher.reply(requests[i]))
             replies=mesh.receive(tag+'answer')
             with case.assertRaises(ValueError):
-                convergence.verify(replies[:3])
+                convergence.verify(replies[:2])
             with case.assertRaises(ValueError):
                 convergence.verify(replies[:3]+[replies[0]])
             with case.assertRaises(ValueError):
@@ -354,7 +372,11 @@ def worker(index):
             reopen(cp.checkpoint_id())
         atomic_write(proof,saved)
         case.assertEqual(reopen(cp.checkpoint_id()).anchor,cp)
-        # Recover the two prior segments locally, then resume on the private copy.
+        # A different peer leaves before repair and remains unavailable.
+        if index == 3:
+            print(json.dumps(history),flush=True)
+            return
+        mesh = Subset(mesh,(0,1,2))
         from hashburst_tep.peer_recovery import Segment
         from hashburst_tep.peer_resumption import Resumption
 
@@ -418,7 +440,7 @@ def worker(index):
         mesh.send('resume-vote',wire(vote))
         votes=list(map(decode,mesh.receive('resume-vote')))
         with case.assertRaisesRegex(ValueError,'distinct'):
-            resume.acknowledge(votes[:3])
+            resume.acknowledge(votes[:2])
         with case.assertRaises(InvalidSignature):
             resume.acknowledge(answers)
         ack=resume.acknowledge(votes[index:]+votes[:index])
@@ -463,13 +485,16 @@ class PeerMeshTests(unittest.TestCase):
             self.assertFalse(failures, failures)
             results=[json.loads(out) for out,_ in logs]
             for history in results:
-                self.assertEqual(history,results[0])
+                self.assertEqual(history,results[0][:len(history)])
                 self.assertEqual(history[1]['predecessor'],history[0]['checkpoint'])
                 self.assertEqual(len(history[1]['validators']),4)
-            print('R7C11_ISOLATED_REVIEW=4/4 SIGNED_READBACK=4/4 PRODUCTION=UNVERIFIED ADMISSION_151=NO')
-            print('R7C10_ISOLATED_FIRST=1 NATIVE_QC=3/4 RECEIPT=4/4 REOPEN=4/4 PRODUCTION=UNVERIFIED')
-            print('R7C9_G4_PROFILE_TEST=4/4 DISTRIBUTED_SEGMENTS=2 RETAINED_HEAD=4/4 PRODUCTION=UNVERIFIED')
-            print('R7C8_ISOLATED_RECOVERY=4/4 READINESS=4/4 FIRST_SUCCESSOR=11 REOPEN_MATCH=4/4 PRODUCTION=UNVERIFIED')
+            self.assertEqual(list(map(len,results)),[3,3,3,2])
+            self.assertEqual(len(results[0][-1]['validators']),3)
+            print('R7C12_FIRST_WITHOUT_PEER_0=PASS RESUME_WITHOUT_PEER_3=PASS SPLIT_2_2=BLOCKED')
+            print('R7C11_ISOLATED_REVIEW=3/4 SIGNED_READBACK=3/4 PRODUCTION=UNVERIFIED ADMISSION_151=NO')
+            print('R7C10_ISOLATED_FIRST=1 NATIVE_QC=3/4 RECEIPT=3/4 REOPEN=3/4 PRODUCTION=UNVERIFIED')
+            print('R7C9_G4_PROFILE_TEST=3/4 DISTRIBUTED_SEGMENTS=2 RETAINED_HEAD=3/4 PRODUCTION=UNVERIFIED')
+            print('R7C8_ISOLATED_RECOVERY=3/4 READINESS=3/4 FIRST_SUCCESSOR=11 REOPEN_MATCH=3/4 PRODUCTION=UNVERIFIED')
             print('R7C6_ISOLATED_UDP_PEERS=4 LOSS_RECOVERED=1 SPLIT_2_2=BLOCKED QC=3/4 REJOIN=1 '
                   'REOPENED=4/4 SUCCESSORS=2 MATCH=4/4 PRODUCTION=UNVERIFIED',flush=True)
 

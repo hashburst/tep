@@ -1,5 +1,7 @@
 # R7-C7 | Independent recovery and continuity review
 
+> Historical draft. [R7-C12](PEER-QUORUM-R7C12.md) supersedes the four-online requirement with certified quorum.
+
 Draft. No host inspection, startup, vote, signature generation, deployment or switch of active state.
 
 ## Evidence boundary

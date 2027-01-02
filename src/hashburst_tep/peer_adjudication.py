@@ -39,7 +39,7 @@ class Finding:
 
 
 def adjudicate(raw, session, reports):
-    """Check all four peer-specific signed findings. Even one unresolved history stops."""
+    """Check supplied peer-specific signed findings. Even one unresolved history stops."""
     engine, first = boot._prepare(raw)
     live.require(first.block.block_id.hex() == CANDIDATE, 'unreviewed first block')
     members = {v.validator_id.hex():v.public_key for v in engine.validator_set.validators}
@@ -52,22 +52,22 @@ def adjudicate(raw, session, reports):
         _verify(members, signature, message)
         findings[vid] = row
         messages[vid] = message
-    live.require(len(findings) == 4, 'four historical peers required')
+    live.require(len(findings) >= engine.validator_set.threshold(), 'history quorum required')
     rows = tuple(findings.values())
     if any(r.history == 'EXISTING' for r in rows):
         return 'RECOVERY_REQUIRED', None
     if (any(r.history != 'NEVER_STARTED' or not r.locks_clear or not r.rule_accepted
             for r in rows) or len({r.governance_digest for r in rows}) != 1):
         return 'HOLD', None
-    return 'REVIEW_UNANIMOUS', sha256(dumps([messages[k] for k in sorted(messages)])).digest()
+    return 'REVIEW_QUORUM', sha256(dumps([messages[k] for k in sorted(messages)])).digest()
 
 
 class FirstReadback:
-    """Each peer challenges all four peers after verifying its own C10 transcript."""
+    """Each peer challenges a quorum after verifying its own C10 transcript."""
 
     def __init__(self, raw, session, reports, declarations, votes, confirmations):
         decision, review = adjudicate(raw, session, reports)
-        live.require(decision == 'REVIEW_UNANIMOUS', decision)
+        live.require(decision == 'REVIEW_QUORUM', decision)
         evidence, receipt = boot.verify_first(raw, session, review, declarations,
                                               votes, confirmations)
         self.engine, _ = boot._prepare(raw)
@@ -93,6 +93,6 @@ class FirstReadback:
         live.require(not self.used and 0 <= time.monotonic()-self.started < 30,
                      'closed or expired readback')
         self.used = True
-        boot._all(self.engine, replies, self.message(self.nonce, ledger))
-        return dict(scope='SIGNED_FIRST_READBACK', peers=4, checkpoint=self.checkpoint.hex(),
+        verified = boot._quorum(self.engine, replies, self.message(self.nonce, ledger))
+        return dict(scope='SIGNED_FIRST_READBACK', peers=len(verified), checkpoint=self.checkpoint.hex(),
                     activation=False, admission_151=False)

@@ -90,7 +90,7 @@ class Recovery(unittest.TestCase):
         reject('unexpected fragment',parts+[(11,b)])
         reject('original anchor',receipt=prior[32:])
         reject('duplicate peer',take=(0,1,2,2))
-        reject('four matching',take=(0,1,2))
+        reject('matching retained quorum',take=(0,1))
         with patch('hashburst_tep.peer_runtime.G7',pins.anchor_id):
             with self.assertRaisesRegex(ValueError,'historical G7'):
                 Repair(raw,pins)
@@ -121,7 +121,7 @@ class Recovery(unittest.TestCase):
         self.reject(target=(8,bytes(32)))
 
     def test_no_partial_or_replayed_acceptance(self):
-        self.reject(exchange=lambda req:self.exchange(req)[:3])
+        self.reject(exchange=lambda req:self.exchange(req)[:2])
         self.reject(exchange=lambda req:self.exchange(req)[:1]*4)
         self.reject(exchange=lambda req:self.exchange(dict(req,nonce='00'*32)))
 
@@ -131,7 +131,7 @@ class Recovery(unittest.TestCase):
 
 
 class Review(unittest.TestCase):
-    def test_exact_plan_all_four_and_domain(self):
+    def test_exact_plan_quorum_and_domain(self):
         from cryptography.exceptions import InvalidSignature
         from hashburst_tep import peer_runtime as rt
         from hashburst_tep.peer_recovery import recovery_message,verify_recovery_review
@@ -149,6 +149,8 @@ class Review(unittest.TestCase):
             for field in args:
                 with self.assertRaises(InvalidSignature):
                     verify_recovery_review(raw,signatures=signatures,**dict(args,**{field:b'X'*32}))
+            signatures.popitem()
+            self.assertEqual(len(verify_recovery_review(raw,signatures=signatures,**args)["signers"]),3)
             signatures.popitem()
             with self.assertRaises(ValueError):
                 verify_recovery_review(raw,signatures=signatures,**args)

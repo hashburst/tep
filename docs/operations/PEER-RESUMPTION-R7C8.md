@@ -1,5 +1,7 @@
 # R7-C8 | First native successor after recovery
 
+> Historical draft. [R7-C12](PEER-QUORUM-R7C12.md) supersedes the four-online requirement with certified quorum.
+
 Draft library only. No daemon, production signer, remote collector or deployment. The test extends the four-process loopback exercise in test_peer_finality.py. Each process owns only its disposable key. Run with Python 3.12 and requirements-rc1.txt installed.
 
     PYTHONPATH=src python -B -m unittest discover -s tests -p test_peer_finality.py -v

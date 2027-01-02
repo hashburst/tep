@@ -124,7 +124,7 @@ class PeerRound:
 
 
 class Convergence:
-    """Fresh, one-use evidence of all four peers reporting one native successor."""
+    """Fresh, one-use evidence of a certified quorum reporting one native successor."""
 
     def __init__(self, ledger, parent):
         self.ledger = ledger
@@ -143,7 +143,7 @@ class Convergence:
             trust = self.ledger.trust
             request = self.request()
             replies = tuple(replies)
-            live.require(len(replies) == len(trust.members) == 4, 'four replies required')
+            live.require(trust.threshold <= len(replies) <= len(trust.members), 'reply quorum required')
             local = self.ledger.anchor
             live.require(local.count == self.parent.count + 1 and
                          load_finalized(self.ledger.receipt).checkpoint == local,
@@ -155,7 +155,7 @@ class Convergence:
                 live.require(vid not in ids and live.canonical(row['candidate']) == raw,
                              'duplicate or divergent reply')
                 ids.add(vid)
-            live.require(ids == set(trust.members) and
+            live.require(ids <= set(trust.members) and len(ids) >= trust.threshold and
                          trust.candidate(live.parse(raw),self.parent,request) == local,
                          'not converged')
             self.done = True

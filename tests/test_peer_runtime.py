@@ -117,6 +117,54 @@ class Runtime(unittest.TestCase):
         self.assertEqual((result['version'],result['applied']),(2,False))
         self.assertEqual(self.ledger.engine.validator_set.digest(),vs.digest())
 
+    def test_retired_validator_does_not_vote_on_replacement_or_successor(self):
+        from hashburst_tep import governance as g, peer_turnover as turn
+        vs = self.f.vs
+        keys = {v.validator_id:k for v,k in zip(vs.validators,self.f.keys)}
+        retired = vs.validators[0].validator_id
+        entrant = b'E'*32
+        keys[entrant] = Ed25519PrivateKey.generate()
+        members = tuple(g.GovernanceMember(v.validator_id,v.public_key,g.ACTIVE)
+                        for v in vs.validators)
+        new = g.GovernanceMember(entrant,keys[entrant].public_key().public_bytes_raw(),g.ENROLLED)
+        initial = state = g.GovernanceState(b'F'*32,1,members+(new,))
+        def sign(group, message):
+            return tuple(FinalityVote(v.validator_id,keys[v.validator_id].sign(message))
+                         for v in group.ordered() if v.validator_id != retired)[:group.threshold()]
+        changes = []
+        for who,target in [(retired,g.SUSPENDED),(entrant,g.CANDIDATE),
+                           (entrant,g.PENDING_ACTIVATION),(entrant,g.ACTIVE)]:
+            m = next(x for x in state.members if x.validator_id == who)
+            proposal = g.GovernanceProposal(state.federation_id,state.version,who,m.public_key,
+                m.public_key,m.state,target,bytes([state.version])*32)
+            group = state.active_validator_set()
+            signatures = sign(group,proposal.vote_message(group))
+            changes.append((proposal,signatures))
+            state = g.apply_governance(state,proposal,signatures,group)
+        args = (self.ledger,initial,changes)
+        pin = dict(retained_digest=initial.digest())
+        message,current = turn.transition(*args,**pin)
+        self.assertNotIn(retired,{v.validator_id for v in current.validators})
+        approvals = sign(vs,message)
+        with self.assertRaises(ValueError):
+            turn.successor(*args,approvals[:2],**pin)
+        with self.assertRaises(ValueError):
+            turn.transition(*args,retained_digest=b'X'*32)
+        proof = turn.successor(*args,approvals,**pin)
+        votes = sign(current,proof[2].vote_message)
+        # Ensure the newcomer actually participates.
+        votes = votes[:2]+(FinalityVote(entrant,keys[entrant].sign(proof[2].vote_message)),)
+        with self.assertRaises(ValueError):
+            turn.receipt_message(*proof,sign(vs,proof[2].vote_message)[:2]+(
+                FinalityVote(retired,keys[retired].sign(proof[2].vote_message)),))
+        ack,_ = turn.receipt_message(*proof,votes)
+        confirmations = sign(current,ack)
+        with self.assertRaises(ValueError):
+            turn.verify_turnover(*args,approvals,votes,confirmations[:2],**pin)
+        result = turn.verify_turnover(*args,approvals,votes,confirmations,**pin)
+        self.assertEqual((result['version'],result['quorum'],result['applied']),(5,3,False))
+        self.assertEqual(self.ledger.engine.validator_set.digest(),vs.digest())
+
     def test_raw_rejected(self):
         self.ledger.close()
         self.prior.write_bytes(self.f.old.encode())

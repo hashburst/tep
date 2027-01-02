@@ -41,11 +41,12 @@ def _prepare(raw):
     return engine, first
 
 
-def _all(engine, rows, message):
+def _quorum(engine, rows, message):
     members = {v.validator_id.hex(): v.public_key for v in engine.validator_set.validators}
     rows = tuple(rows)
-    live.require(len(rows) == 4 and {v.validator_id.hex() for v in rows} == set(members),
-                 'four distinct peers required')
+    live.require(len(rows) >= engine.validator_set.threshold() and
+                 len({v.validator_id for v in rows}) == len(rows),
+                 'quorum of distinct peers required')
     for vote in rows:
         _verify(members, vote, message)
     return tuple(sorted(rows, key=lambda v: v.validator_id))
@@ -62,16 +63,16 @@ def intent(raw, session, review_digest):
 def proposal(raw, session, review_digest, declarations):
     msg = intent(raw, session, review_digest)
     engine, first = _prepare(raw)
-    _all(engine, declarations, msg)
+    _quorum(engine, declarations, msg)
     return first.vote_message
 
 
 def _receipt(raw, session, review_digest, declarations, votes):
     msg = intent(raw, session, review_digest)
     engine, first = _prepare(raw)
-    _all(engine, declarations, msg)
-    # As in C8, all peers participate and agree on a single native 3/4 subset.
-    selected = _all(engine, votes, first.vote_message)[:3]
+    _quorum(engine, declarations, msg)
+    # Canonical order for a shared vote bundle. Confirmations bind its exact QC.
+    selected = _quorum(engine, votes, first.vote_message)[:engine.validator_set.threshold()]
     qc = engine.make_qc(first, selected)
     live.require(verify_qc(qc, engine.validator_set), 'invalid first QC')
     cp = Checkpoint(qc.network_id, 1, first.block.h, qc.block_id,
@@ -87,7 +88,7 @@ def confirmation(raw, session, review_digest, declarations, votes):
 def verify_first(raw, session, review_digest, declarations, votes, confirmations):
     """Replay public evidence in temporary storage. Returns evidence and native bytes."""
     engine, first, qc, cp, ack = _receipt(raw, session, review_digest, declarations, votes)
-    _all(engine, confirmations, ack)
+    _quorum(engine, confirmations, ack)
     with TemporaryDirectory() as tmp:
         path = Path(tmp)/'receipt.bin'
         engine.finalize(path, first, qc.votes)

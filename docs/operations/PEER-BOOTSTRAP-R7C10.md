@@ -1,5 +1,7 @@
 # R7-C10 | Draft G4 first-block verification
 
+> Historical draft. [R7-C12](PEER-QUORUM-R7C12.md) supersedes the four-online requirement with certified quorum.
+
 Only for a network independently demonstrated never to have started. Absence of files, missing receipts, a G7 test checkpoint or agreement by four peers cannot alone establish this fact. Any prior head, unresolved governance change, outstanding vote, conflicting lock, incomplete history or uncertainty requires a halt and continuity review. Keep all existing stores intact. The verifier has no host access, deployment entry point or private signer.
 
 ## Proposed first transition
