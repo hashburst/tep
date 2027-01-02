@@ -241,7 +241,7 @@ def worker(index):
         atomic_write(proof,saved)
         case.assertEqual(reopen(cp.checkpoint_id()).anchor,cp)
         # Recover the two prior segments locally, then resume on the private copy.
-        from hashburst_tep.peer_recovery import recover, Segment
+        from hashburst_tep.peer_recovery import Segment
         from hashburst_tep.peer_resumption import Resumption
 
         def exchange(request):
@@ -251,10 +251,27 @@ def worker(index):
             return mesh.receive('proof')
 
         retained=(cp.count,cp.checkpoint_id())
-        copy=recover(root,pins=(trust.pins[0],trust.pins[2]),evidence=raw,
-                     original_receipt=(root/'prior.bin').read_bytes(),
-                     segments=[Segment.read(directory/('%020d'%h)) for h in (9,10)],
-                     retained_head=retained,target=retained,exchange=exchange)
+        from hashburst_tep.peer_continuity import Repair, Retained
+        prior=(root/'prior.bin').read_bytes()
+        pins=Retained(trust.pins[0],trust.pins[2],sha256(prior).digest(),*retained)
+        repair=Repair(raw,pins)
+        mesh.send('pin-request',repair.nonce.hex())
+        requests=mesh.receive('pin-request')
+        mesh.send('pin-response',lambda i:wire(FinalityVote(identity,
+                  key.sign(repair.message(bytes.fromhex(requests[i]))))))
+        attestations=list(map(decode,mesh.receive('pin-response')))
+        # Each peer contributes one of the two heights. Copies overlap.
+        h=9+index%2
+        part=Segment.read(directory/('%020d'%h))
+        mesh.send('fragment',[h,part.candidate.hex(),part.receipt.hex(),part.confirmations.hex()])
+        fragments=[(n,Segment(*map(bytes.fromhex,fields)))
+                   for n,*fields in mesh.receive('fragment')]
+        opts=dict(original_receipt=prior,fragments=fragments,exchange=exchange)
+        with case.assertRaises(InvalidSignature):
+            Repair(raw,pins).restore(root,replies=attestations,**opts)
+        copy=repair.restore(root,replies=attestations,**opts)
+        with case.assertRaisesRegex(ValueError,'closed'):
+            repair.restore(root,replies=attestations,**opts)
         directory=copy/'journal'
         ledger=reopen(retained[1])
         path=root/'votes.json'
@@ -335,6 +352,7 @@ class PeerMeshTests(unittest.TestCase):
                 self.assertEqual(history,results[0])
                 self.assertEqual(history[1]['predecessor'],history[0]['checkpoint'])
                 self.assertEqual(len(history[1]['validators']),4)
+            print('R7C9_G4_PROFILE_TEST=4/4 DISTRIBUTED_SEGMENTS=2 RETAINED_HEAD=4/4 PRODUCTION=UNVERIFIED')
             print('R7C8_ISOLATED_RECOVERY=4/4 READINESS=4/4 FIRST_SUCCESSOR=11 REOPEN_MATCH=4/4 PRODUCTION=UNVERIFIED')
             print('R7C6_ISOLATED_UDP_PEERS=4 LOSS_RECOVERED=1 SPLIT_2_2=BLOCKED QC=3/4 REJOIN=1 '
                   'REOPENED=4/4 SUCCESSORS=2 MATCH=4/4 PRODUCTION=UNVERIFIED',flush=True)

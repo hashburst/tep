@@ -32,6 +32,7 @@ class Recovery(unittest.TestCase):
         owners=[]
         for i,(v,k) in enumerate(zip(data.vs.validators,data.keys)):
             owners.append((v.validator_id,PersistentVoteLock(root/str(i)),k.sign))
+        self.owners=owners
         parts=[]
         heads=[]
         for _ in range(2):
@@ -61,6 +62,44 @@ class Recovery(unittest.TestCase):
         with self.assertRaises((ValueError,TypeError)):
             recover(self.work,**{**self.args,**change})
         self.assertFalse(list(self.work.iterdir()))
+
+    def test_distributed_repair_rejects_gaps_conflicts_and_wrong_scope(self):
+        from dataclasses import replace
+        from hashlib import sha256
+        from hashburst_tep.peer_continuity import Repair, Retained
+        from hashburst_tep.federation import FinalityVote
+        from cryptography.exceptions import InvalidSignature
+
+        prior=self.args['original_receipt']
+        raw=self.args['evidence']
+        pins=Retained(*self.args['pins'],sha256(prior).digest(),*self.args['target'])
+        a,b=self.args['segments']
+        parts=[(9,a),(10,b)]
+
+        def reject(reason, fragments=parts, receipt=prior, take=(0,1,2,3)):
+            session=Repair(raw,pins)
+            msg=session.message(session.nonce)
+            replies=[FinalityVote(self.owners[i][0],self.owners[i][2](msg)) for i in take]
+            with self.assertRaisesRegex(ValueError,reason):
+                session.restore(self.work,replies=replies,original_receipt=receipt,
+                                fragments=fragments,exchange=self.exchange)
+            self.assertFalse(list(self.work.iterdir()))
+
+        reject('missing segment',parts[:1])
+        reject('conflicting copies',parts+[(9,replace(a,receipt=b.receipt))])
+        reject('unexpected fragment',parts+[(11,b)])
+        reject('original anchor',receipt=prior[32:])
+        reject('duplicate peer',take=(0,1,2,2))
+        reject('four matching',take=(0,1,2))
+        with patch('hashburst_tep.peer_runtime.G7',pins.anchor_id):
+            with self.assertRaisesRegex(ValueError,'historical G7'):
+                Repair(raw,pins)
+        session=Repair(raw,pins)
+        other=Repair(raw,replace(pins,head_id=b'X'*32))
+        replies=[FinalityVote(i,sign(other.message(session.nonce))) for i,_,sign in self.owners]
+        with self.assertRaises(InvalidSignature):
+            session.restore(self.work,replies=replies,original_receipt=prior,
+                            fragments=parts,exchange=self.exchange)
 
     def test_exact_native_recovery(self):
         root=recover(self.work,**self.args)
