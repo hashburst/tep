@@ -1,0 +1,37 @@
+name: G4 peer key contact
+on:
+  pull_request:
+    paths: ['.github/workflows/g4-contact.yml', '.github/scripts/g4_contact.py']
+  push:
+    branches: [main]
+    paths: ['.github/workflows/g4-contact.yml', '.github/scripts/g4_contact.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify-client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: /usr/bin/python3 -IB .github/scripts/g4_contact.py test
+  contact:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'hashburst/tep'
+    needs: verify-client
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['153', '154', '155', '157']
+    runs-on: [self-hosted, "tep-testnet-${{ matrix.node }}"]
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: g4-contact-${{ github.run_id }}-${{ github.run_attempt }}
+          sparse-checkout: .github/scripts
+      - name: Verify the local G4 key without requesting a vote
+        working-directory: g4-contact-${{ github.run_id }}-${{ github.run_attempt }}
+        run: /usr/bin/python3 -IB .github/scripts/g4_contact.py "${{ matrix.node }}"
