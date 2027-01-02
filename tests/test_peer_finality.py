@@ -121,6 +121,75 @@ def seed(mesh, vals, key, root):
     return vs,raw,live.Trust(raw,(sha256(raw).hexdigest(),genesis.genesis_id().hex(),old.checkpoint_id().hex()))
 
 
+def first_round(mesh, vals, key, root):
+    from hashburst_tep import peer_bootstrap as boot
+    from hashburst_tep.anti_equivocation import VoteLockKey
+    from hashlib import sha3_256
+
+    case = unittest.TestCase()
+    vs = ValidatorSet(1, vals)
+    genesis = ProductionGenesis(b'F'*32,b'D'*32,1,vs,ConsensusParameters(2,3,30),
+                                VDFParameters(b'CG-WESO-v1',1024,4096))
+    obj = dict(network_id=genesis.network_id.hex(), chain_id=genesis.chain_id.hex(),
+               protocol_version=1, validator_set_version=1,
+               validators=[dict(id=v.validator_id.hex(),public_key=v.public_key.hex()) for v in vals],
+               consensus=dict(numerator=2,denominator=3,max_clock_skew_seconds=30),
+               vdf=dict(suite='CG-WESO-v1',discriminant_bits=1024,iterations=4096))
+    raw = live.canonical(obj)
+    me = vals[mesh.index].validator_id
+    def collect(tag, message):
+        mesh.send(tag, wire(FinalityVote(me,key.sign(message))))
+        rows = list(map(decode,mesh.receive(tag)))
+        return rows[mesh.index:] + rows[:mesh.index]
+
+    mesh.send('entropy',os.urandom(32).hex())
+    session = sha256(live.canonical(mesh.receive('entropy'))).digest()
+    review = sha256(b'disposable never-started test network').digest()
+    with patch.multiple(rt,G4=genesis.genesis_id().hex(),SET=vs.digest().hex()):
+        args = (raw,session,review)
+        with case.assertRaisesRegex(ValueError,'profile'):
+            boot.intent(live.canonical(dict(obj,chain_id='00'*32)),session,review)
+        with case.assertRaisesRegex(ValueError,'review'):
+            boot.intent(raw,session,None)
+        declarations = collect('first-intent',boot.intent(*args))
+        with case.assertRaisesRegex(ValueError,'distinct'):
+            boot.proposal(*args,declarations[:3])
+        with case.assertRaises(InvalidSignature):
+            boot.proposal(raw,b'R'*32,review,declarations)
+        message = boot.proposal(*args,declarations)
+        path = root/'first-locks'
+        lock = VoteLockKey(genesis.network_id,1,1,me)
+        PersistentVoteLock(path).authorize(lock,sha3_256(message).digest())
+        with case.assertRaisesRegex(ValueError,'equivocation'):
+            PersistentVoteLock(path).authorize(lock,b'X'*32)
+        votes = collect('first-native',message)
+        with case.assertRaisesRegex(ValueError,'distinct'):
+            boot.confirmation(*args,declarations,votes[:2])
+        with case.assertRaises(InvalidSignature):
+            boot.confirmation(*args,declarations,declarations)
+        ack = boot.confirmation(*args,declarations,votes)
+        acks = collect('first-ack',ack)
+        with case.assertRaisesRegex(ValueError,'distinct'):
+            boot.verify_first(*args,declarations,votes,acks[:3]+acks[:1])
+        with case.assertRaises(InvalidSignature):
+            boot.verify_first(*args,declarations,votes,votes)
+        evidence,receipt = boot.verify_first(*args,declarations,votes,acks)
+        prior = root/'first.bin'
+        atomic_write(prior,receipt)
+        trust = rt.local_g4(evidence,sha256(evidence).hexdigest(),receipt[:32].hex(),prior)
+        case.assertEqual(trust.initial.count,1)
+        directory = root/'first-journal'
+        directory.mkdir(mode=0o700)
+        for _ in range(2):
+            ledger = FederatedLedger(directory,trust,evidence,prior,expected_head=receipt[:32])
+            try:
+                case.assertEqual(ledger.prepare().block.header[1],2)
+            finally:
+                ledger.close()
+        mesh.send('first-readback',sha256(receipt+evidence).hexdigest())
+        case.assertEqual(len(set(mesh.receive('first-readback'))),1)
+
+
 def worker(index):
     case=unittest.TestCase()
     with ExitStack() as stack:
@@ -135,6 +204,7 @@ def worker(index):
         mesh=Mesh(sock,index,info)
         vals=tuple(Validator(bytes([i+1])*32,bytes.fromhex(row[1])) for i,row in enumerate(info))
         stack.callback(mesh.close)
+        first_round(mesh,vals,key,root)
         vs,raw,trust=seed(mesh,vals,key,root)
         if index == 0:
             case.assertTrue(mesh.dropped)
@@ -352,6 +422,7 @@ class PeerMeshTests(unittest.TestCase):
                 self.assertEqual(history,results[0])
                 self.assertEqual(history[1]['predecessor'],history[0]['checkpoint'])
                 self.assertEqual(len(history[1]['validators']),4)
+            print('R7C10_ISOLATED_FIRST=1 NATIVE_QC=3/4 RECEIPT=4/4 REOPEN=4/4 PRODUCTION=UNVERIFIED')
             print('R7C9_G4_PROFILE_TEST=4/4 DISTRIBUTED_SEGMENTS=2 RETAINED_HEAD=4/4 PRODUCTION=UNVERIFIED')
             print('R7C8_ISOLATED_RECOVERY=4/4 READINESS=4/4 FIRST_SUCCESSOR=11 REOPEN_MATCH=4/4 PRODUCTION=UNVERIFIED')
             print('R7C6_ISOLATED_UDP_PEERS=4 LOSS_RECOVERED=1 SPLIT_2_2=BLOCKED QC=3/4 REJOIN=1 '
