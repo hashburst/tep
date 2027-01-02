@@ -240,6 +240,75 @@ def worker(index):
             reopen(cp.checkpoint_id())
         atomic_write(proof,saved)
         case.assertEqual(reopen(cp.checkpoint_id()).anchor,cp)
+        # Recover the two prior segments locally, then resume on the private copy.
+        from hashburst_tep.peer_recovery import recover, Segment
+        from hashburst_tep.peer_resumption import Resumption
+
+        def exchange(request):
+            mesh.send('recover',request)
+            requests=mesh.receive('recover')
+            mesh.send('proof',lambda i:publisher.reply(requests[i]))
+            return mesh.receive('proof')
+
+        retained=(cp.count,cp.checkpoint_id())
+        copy=recover(root,pins=(trust.pins[0],trust.pins[2]),evidence=raw,
+                     original_receipt=(root/'prior.bin').read_bytes(),
+                     segments=[Segment.read(directory/('%020d'%h)) for h in (9,10)],
+                     retained_head=retained,target=retained,exchange=exchange)
+        directory=copy/'journal'
+        ledger=reopen(retained[1])
+        path=root/'votes.json'
+        digest=sha256(path.read_bytes()).digest()
+
+        def start(head=retained,pin=digest):
+            return Resumption(ledger,head,identity,path,pin,key.sign)
+
+        with case.assertRaisesRegex(ValueError,'head'):
+            start((10,b'X'*32))
+        with case.assertRaisesRegex(ValueError,'locks'):
+            start(pin=b'X'*32)
+        expired=start()
+        expired.started-=31
+        with case.assertRaisesRegex(ValueError,'expired'):
+            expired.answer(expired.nonce)
+        resume=start()
+        mesh.send('challenge',resume.nonce.hex())
+        challenges=mesh.receive('challenge')
+        mesh.send('readiness',lambda i:wire(resume.answer(bytes.fromhex(challenges[i]))))
+        answers=list(map(decode,mesh.receive('readiness')))
+        with case.assertRaisesRegex(ValueError,'distinct'):
+            resume.vote(answers[:3]+answers[:1])
+        with case.assertRaises(InvalidSignature):
+            start().vote(answers)
+        case.assertEqual(sha256(path.read_bytes()).digest(),digest)
+        vote=resume.vote(answers)
+        with case.assertRaisesRegex(ValueError,'closed'):
+            resume.vote(answers)
+        mesh.send('resume-vote',wire(vote))
+        votes=list(map(decode,mesh.receive('resume-vote')))
+        with case.assertRaisesRegex(ValueError,'distinct'):
+            resume.acknowledge(votes[:3])
+        with case.assertRaises(InvalidSignature):
+            resume.acknowledge(answers)
+        ack=resume.acknowledge(votes[index:]+votes[:index])
+        mesh.send('resume-ack',wire(ack))
+        acks=list(map(decode,mesh.receive('resume-ack')))
+        successor,_=resume.finalize(acks[:3])
+        with case.assertRaisesRegex(ValueError,'closed'):
+            resume.finalize(acks)
+        ledger.close()
+        ledger=reopen(successor.checkpoint_id())
+        check=Convergence(ledger,cp)
+        publisher=live.Publisher(trust,ledger.receipt.parent/'candidate.json',ledger.receipt,
+                                 identity.hex(),root/'ephemeral')
+        mesh.send('post',check.request())
+        requests=mesh.receive('post')
+        mesh.send('post-reply',lambda i:publisher.reply(requests[i]))
+        result=check.verify(mesh.receive('post-reply'))
+        case.assertEqual(result['count'],11)
+        case.assertEqual(result['predecessor'],retained[1].hex())
+        case.assertFalse((root/'local'/('%020d'%11)).exists())
+        history.append(result)
         print(json.dumps(history),flush=True)
 
 
@@ -266,6 +335,7 @@ class PeerMeshTests(unittest.TestCase):
                 self.assertEqual(history,results[0])
                 self.assertEqual(history[1]['predecessor'],history[0]['checkpoint'])
                 self.assertEqual(len(history[1]['validators']),4)
+            print('R7C8_ISOLATED_RECOVERY=4/4 READINESS=4/4 FIRST_SUCCESSOR=11 REOPEN_MATCH=4/4 PRODUCTION=UNVERIFIED')
             print('R7C6_ISOLATED_UDP_PEERS=4 LOSS_RECOVERED=1 SPLIT_2_2=BLOCKED QC=3/4 REJOIN=1 '
                   'REOPENED=4/4 SUCCESSORS=2 MATCH=4/4 PRODUCTION=UNVERIFIED',flush=True)
 
