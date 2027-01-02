@@ -1,0 +1,25 @@
+[Unit]
+Description=G4 local signer request
+[Service]
+User=hb-g4
+Group=hb-g4
+LoadCredential=identity:/etc/hb-g4/identity
+ExecStart=/opt/hb-g4/venv/bin/python -IB -m hashburst_tep.g4_service
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=45
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/hb-g4

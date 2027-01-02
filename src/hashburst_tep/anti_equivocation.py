@@ -25,7 +25,7 @@ class PersistentVoteLock:
     def __init__(self,path):
         self.path=os.fspath(path);self._locks={}
         if os.path.exists(self.path):
-            raw=json.load(open(self.path,"r",encoding="utf-8"))
+            with open(self.path,"r",encoding="utf-8") as handle:raw=json.load(handle)
             if raw.get("schema")!="hb-vote-lock-v1":raise ValueError("unsupported vote-lock schema")
             self._locks=dict(raw.get("locks",{}))
     def _save(self):
