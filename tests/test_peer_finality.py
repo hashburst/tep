@@ -144,8 +144,32 @@ def first_round(mesh, vals, key, root):
 
     mesh.send('entropy',os.urandom(32).hex())
     session = sha256(live.canonical(mesh.receive('entropy'))).digest()
-    review = sha256(b'disposable never-started test network').digest()
     with patch.multiple(rt,G4=genesis.genesis_id().hex(),SET=vs.digest().hex()):
+        from hashburst_tep import peer_adjudication as adj
+        _, first = boot._prepare(raw)
+        def finding(vid):
+            return adj.Finding(vid,'NEVER_STARTED',sha256(b'archive'+vid).digest(),
+                sha256(b'locks'+vid).digest(),sha256(b'test governance').digest(),True,True)
+
+        with patch.object(adj,'CANDIDATE',first.block.block_id.hex()):
+            signatures = collect('history',finding(me).message(session))
+            reports = [(finding(sig.validator_id),sig) for sig in signatures]
+            status,review = adj.adjudicate(raw,session,reports)
+            case.assertEqual(status,'REVIEW_UNANIMOUS')
+            with case.assertRaisesRegex(ValueError,'four historical'):
+                adj.adjudicate(raw,session,reports[:3])
+            with case.assertRaisesRegex(ValueError,'duplicate'):
+                adj.adjudicate(raw,session,reports[:3]+reports[:1])
+            with case.assertRaises(InvalidSignature):
+                adj.adjudicate(raw,b'Z'*32,reports)
+            for change, expected in [
+                    (dict(history='UNKNOWN'),'HOLD'), (dict(locks_clear=False),'HOLD'),
+                    (dict(rule_accepted=False),'HOLD'), (dict(governance_digest=b'G'*32),'HOLD'),
+                    (dict(history='EXISTING'),'RECOVERY_REQUIRED')]:
+                changed = replace(finding(me),**change)
+                signed = FinalityVote(me,key.sign(changed.message(session)))
+                altered = [(changed,signed) if r.validator == me else (r,s) for r,s in reports]
+                case.assertEqual(adj.adjudicate(raw,session,altered),(expected,None))
         args = (raw,session,review)
         with case.assertRaisesRegex(ValueError,'profile'):
             boot.intent(live.canonical(dict(obj,chain_id='00'*32)),session,review)
@@ -184,6 +208,26 @@ def first_round(mesh, vals, key, root):
             ledger = FederatedLedger(directory,trust,evidence,prior,expected_head=receipt[:32])
             try:
                 case.assertEqual(ledger.prepare().block.header[1],2)
+            finally:
+                ledger.close()
+        with patch.object(adj,'CANDIDATE',first.block.block_id.hex()):
+            check = adj.FirstReadback(raw,session,reports,declarations,votes,acks)
+            ledger = FederatedLedger(directory,trust,evidence,prior,expected_head=receipt[:32])
+            try:
+                mesh.send('reopen-request',check.nonce.hex())
+                requests = mesh.receive('reopen-request')
+                mesh.send('reopen-reply',lambda i:wire(FinalityVote(me,
+                    key.sign(check.message(bytes.fromhex(requests[i]),ledger)))))
+                replies = list(map(decode,mesh.receive('reopen-reply')))
+                result = check.verify(ledger,replies)
+                case.assertEqual(result['peers'],4)
+                case.assertFalse(result['activation'] or result['admission_151'])
+                with case.assertRaisesRegex(ValueError,'closed'):
+                    check.verify(ledger,replies)
+                atomic_write(prior,receipt[:-1])
+                with case.assertRaisesRegex(ValueError,'mismatch'):
+                    check.message(check.nonce,ledger)
+                atomic_write(prior,receipt)
             finally:
                 ledger.close()
         mesh.send('first-readback',sha256(receipt+evidence).hexdigest())
@@ -422,6 +466,7 @@ class PeerMeshTests(unittest.TestCase):
                 self.assertEqual(history,results[0])
                 self.assertEqual(history[1]['predecessor'],history[0]['checkpoint'])
                 self.assertEqual(len(history[1]['validators']),4)
+            print('R7C11_ISOLATED_REVIEW=4/4 SIGNED_READBACK=4/4 PRODUCTION=UNVERIFIED ADMISSION_151=NO')
             print('R7C10_ISOLATED_FIRST=1 NATIVE_QC=3/4 RECEIPT=4/4 REOPEN=4/4 PRODUCTION=UNVERIFIED')
             print('R7C9_G4_PROFILE_TEST=4/4 DISTRIBUTED_SEGMENTS=2 RETAINED_HEAD=4/4 PRODUCTION=UNVERIFIED')
             print('R7C8_ISOLATED_RECOVERY=4/4 READINESS=4/4 FIRST_SUCCESSOR=11 REOPEN_MATCH=4/4 PRODUCTION=UNVERIFIED')
