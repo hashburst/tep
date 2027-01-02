@@ -4,7 +4,13 @@ Canonical repository for the HashBurst TEP protocol family and runtime.
 
 ## Status
 
-The current protocol baseline is **v0.2.0-rc1**.
+The published mainnet release is [v1.0.0-mainnet](https://github.com/hashburst/tep/releases/tag/v1.0.0-mainnet).
+[v1.0.1-mainnet-observer](https://github.com/hashburst/tep/releases/tag/v1.0.1-mainnet-observer)
+is an observer prerelease. The peer runtime on this branch is separate from
+both published artifacts. See [quorum and turnover](docs/operations/PEER-QUORUM-R7C12.md)
+and [epoch restart and directory](docs/operations/PEER-EPOCH-R7C13.md).
+
+## Historical baseline v0.2.0-rc1
 
 This release candidate defines the foundational TEP ledger, TEP Proof of History, deterministic encoding, record protection, checkpoint and recovery mechanisms, peer identity, addressing, registry, reachability, discovery and compatibility with the deployed TEP v2.2 transport implementation.
 
