@@ -1,9 +1,11 @@
 """Use peer-signed registry records committed by the local ledger, without a fixed publisher."""
 import asyncio
+import secrets
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 import time
 
 from . import mainnet_live as live
-from .encoding import loads
+from .encoding import loads, dumps
 from .ledger_discovery import LiveDirectory, TOPIC, TTL
 from .ledger_discovery_broker import RegistryRelay, peer_reply
 from .ledger_discovery_host import Broker
@@ -25,10 +27,12 @@ class LocalBroker(Broker):
 
 class PeerDirectory(LiveDirectory):
     """Use after initial ledger synchronization. No automatic registration or votes."""
-    def __init__(self, state, read_payload, engine):
+    def __init__(self, state, read_payload, engine, *, local_sign=None):
         live.require(state.trust.genesis == G4 and state.trust.initial.checkpoint_id().hex()!=G7
                      and state.trust.initial.block_id.hex()!=TEST_BLOCK, "foreign or historical peer ledger")
         self._engine = engine
+        self._local_sign = local_sign
+        self._registry = None
         self._payload = read_payload
         self._session = None
         relay = RegistryRelay(state.anchor.network_id, self._read, self._exchange)
@@ -88,12 +92,52 @@ class PeerDirectory(LiveDirectory):
         return answer
 
     def refresh(self, endpoints, *, loopback_test=False):
-        self._session = None
+        self._session = self._registry = None
+        observed = int(time.time())
         try:
-            return super().refresh(endpoints,loopback_test=loopback_test)
+            view = super().refresh(endpoints,loopback_test=loopback_test)
+            cp,start,reg,_,_ = self._current()
+            confirmed = {peer['address'] for peer in view['peers']}
+            if self._local_sign is not None:
+                engine = self._engine
+                entry = reg.by_node_id(engine.node_id)
+                live.require(engine.app_ready and binding(entry)==(engine.node_id,engine.peer_id,
+                             bytes.fromhex(engine.crypto.pubkey_hex)), 'local APP binding required')
+                msg = b'HB-TEP-LOCAL-PRESENCE-v1\x00' + dumps([cp,entry.address,secrets.token_bytes(32)])
+                key = entry.binding.statement.identity.signing_public_key
+                Ed25519PublicKey.from_public_bytes(key).verify(self._local_sign(msg),msg)
+                confirmed.add(entry.address.hex())
+            rows = [dict(address=k.hex(),confirmed=k.hex() in confirmed) for k in sorted(reg._by_address)]
+            trust = self.state.trust
+            data = dict(dns_source=view['dns_source'],network_id=reg.network_id.hex(),
+                genesis_id=trust.genesis,epoch_anchor=trust.pins[2],epoch_evidence_sha256=trust.pins[0],
+                checkpoint_id=cp.hex(),finalized_count=view['finalized_count'],
+                validator_set_version=self.state.anchor.validator_set_version,
+                observed_at=observed,expires_at=observed+TTL,registered=len(rows),
+                confirmed=len(confirmed),members=rows)
+            private = data.copy()
+            if self._local_sign is not None:
+                private['local_address'] = entry.address.hex()
+                message = b'HB-TEP-SITE-REGISTRY-v1\x00' + live.canonical(private)
+                signature = self._local_sign(message)
+                Ed25519PublicKey.from_public_bytes(key).verify(signature,message)
+                private['local_signature'] = signature.hex()
+            self._registry = (cp,start,data,private)
+            return view
         except BaseException:
-            self._session = None
+            self._session = self._snapshot = self._registry = None
             raise
+
+    def read(self, path):
+        if path not in ('/v1/tep/registry','/api/hashburst/tep/registry'):
+            return super().read(path)
+        snap = self._registry
+        if snap:
+            cp,start,data,private = snap
+            if (self.state.anchor.checkpoint_id()==cp and 0 <= time.monotonic()-start < TTL
+                    and data['observed_at'] <= time.time() < data['expires_at']):
+                return 200,live.canonical(private if path == "/v1/tep/registry" else data)
+        return 503,b'{"error":"fresh_ledger_required"}'
 
     def admission_preview(self, local_binding):
         """Check this node's own binding. A successful check confers no validator role."""

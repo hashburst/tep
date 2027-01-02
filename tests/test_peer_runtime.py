@@ -164,6 +164,35 @@ class Runtime(unittest.TestCase):
         result = turn.verify_turnover(*args,approvals,votes,confirmations,**pin)
         self.assertEqual((result['version'],result['quorum'],result['applied']),(5,3,False))
         self.assertEqual(self.ledger.engine.validator_set.digest(),vs.digest())
+        from hashburst_tep import peer_epoch as epoch
+        from hashburst_tep.peer_finality import PeerRound
+        from hashburst_tep.anti_equivocation import PersistentVoteLock
+        cert = epoch.certificate(changes,approvals,votes,confirmations)
+        path,head = epoch.stage(self.ledger,initial,cert,**pin)
+        def reopen(expected):
+            return epoch.EpochLedger(path,self.ledger,initial,expected_head=expected,**pin)
+        ledger = reopen(head)
+        try:
+            self.assertEqual(ledger.governance.digest(),state.digest())
+            self.assertNotIn(retired.hex(),ledger.trust.members)
+            rnd = PeerRound(ledger)
+            own = [(i,PersistentVoteLock(path/i.hex()),keys[i].sign) for i in
+                   (entrant,vs.validators[1].validator_id,vs.validators[2].validator_id)]
+            with self.assertRaises(ValueError):
+                rnd.vote(retired,own[0][1],keys[retired].sign)
+            ballots = [rnd.vote(*o) for o in own]
+            acks = [rnd.acknowledge(ballots,*o) for o in own]
+            cp,_ = rnd.finalize(ballots,acks)
+        finally:
+            ledger.close()
+        with self.assertRaises(ValueError):
+            reopen(head)
+        again = reopen(cp.checkpoint_id())
+        self.assertEqual(again.anchor,cp)
+        again.close()
+        (path/'transition.bin').write_bytes(cert[:-1])
+        with self.assertRaises(ValueError):
+            reopen(cp.checkpoint_id())
 
     def test_raw_rejected(self):
         self.ledger.close()
@@ -186,9 +215,21 @@ class Runtime(unittest.TestCase):
             return target,('8.8.8.8',47777),row
         engine=SimpleNamespace(node_id='node-0',peer_id='peer-0',presence_exchange=exchange,
             crypto=SimpleNamespace(pubkey_hex=self.bindings[0][2].hex()))
-        view=pp.PeerDirectory(state,lambda d:self.raw,engine)
+        engine.app_ready=True
+        view=pp.PeerDirectory(state,lambda d:self.raw,engine,local_sign=self.keys[0].sign)
+        self.assertEqual(view.read('/v1/tep/registry')[0],503)
         result=view.refresh(urls,loopback_test=True)
         self.assertEqual(len(result['peers']),1)
+        code,raw = view.read('/v1/tep/registry')
+        public_code,public=view.read('/api/hashburst/tep/registry')
+        self.assertEqual((code,public_code),(200,200))
+        self.assertNotIn('local_signature',live.parse(public))
+        self.assertIn('local_signature',live.parse(raw))
+        obj=live.parse(raw)
+        self.assertEqual((code,obj['confirmed'],obj['dns_source']),(200,2,'tep_ledger_test'))
+        self.assertNotIn(b'8.8.8.8',raw)
+        with patch.object(pp.time,'time',return_value=obj['expires_at']):
+            self.assertEqual(view.read('/v1/tep/registry')[0],503)
         self.assertFalse(view.admission_preview(self.bindings[0])['activation'])
         with self.assertRaises(ValueError):
             view.admission_preview(('151','unknown',bytes(32)))

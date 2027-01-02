@@ -89,21 +89,25 @@ class PeerLedger:
                 os.close(self.fd)
                 self.fd = None
 
+    def _origin(self, trust, evidence, receipt):
+        verified = local_g4(evidence, trust.pins[0], trust.pins[2], receipt)
+        vals = tuple(Validator(bytes.fromhex(i), k) for i,k in verified.members.items())
+        vs = ValidatorSet(1, vals)
+        live.require(len(vals) == 4 and vs.digest().hex() == SET, "unsupported set transition")
+        return verified, vs
+
     def _open(self, trust, evidence, receipt, head):
-        self.trust = local_g4(evidence, trust.pins[0], trust.pins[2], receipt)
+        self.trust, vs = self._origin(trust, evidence, receipt)
         self.anchor = self.trust.initial
         self.sequence = -1
         self.evidence = evidence
         self.receipt = Path(receipt)
-        vals = tuple(Validator(bytes.fromhex(i), k) for i,k in self.trust.members.items())
-        vs = ValidatorSet(1, vals)
-        live.require(len(vals) == 4 and vs.digest().hex() == SET, "unsupported set transition")
         cfg = live.parse(self.trust.genesis_record)['vdf']
         self.engine = LedgerOrchestrator(network_id=self.anchor.network_id,
             vdf_params_hash=self.anchor.vdf_params_hash, vdf_suite=self.trust.vdf_suite,
             iterations=cfg['iterations'], adapter=CGWesoV1(), validator_set=vs)
         membership = dict(genesis=G4, initial=self.anchor.checkpoint_id().hex(),
-            members={i:k.hex() for i,k in self.trust.members.items()}, version=1, set_digest=SET)
+            members={i:k.hex() for i,k in self.trust.members.items()}, version=vs.version, set_digest=vs.digest().hex())
         if self.journal_profile is not None:
             membership['journal_profile'] = self.journal_profile
         manifest = live.canonical(membership)
