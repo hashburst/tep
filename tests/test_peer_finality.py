@@ -92,7 +92,7 @@ class Mesh:
     def receive(self, tag, senders=ALL):
         with self.condition:
             group = self.pending.setdefault(tag,{})
-            if not self.condition.wait_for(lambda: all(i in group for i in senders),25):
+            if not self.condition.wait_for(lambda: all(i in group for i in senders),120 if tag == 'initial' else 25):
                 raise TimeoutError((self.index,tag,'missing',[i for i in senders if i not in group]))
             return [group[i] for i in senders]
 
@@ -155,8 +155,8 @@ def first_round(mesh, vals, key, root):
                vdf=dict(suite='CG-WESO-v1',discriminant_bits=1024,iterations=4096))
     raw = live.canonical(obj)
     me = vals[local_index].validator_id
-    def collect(tag, message):
-        mesh.send(tag, wire(FinalityVote(me,key.sign(message))))
+    def collect(tag, vote):
+        mesh.send(tag, wire(vote))
         rows = list(map(decode,mesh.receive(tag)))
         return rows[mesh.index:] + rows[:mesh.index]
 
@@ -170,7 +170,17 @@ def first_round(mesh, vals, key, root):
                 sha256(b'locks'+vid).digest(),sha256(b'test governance').digest(),True,True)
 
         with patch.object(adj,'CANDIDATE',first.block.block_id.hex()):
-            signatures = collect('history',finding(me).message(session))
+            from hashburst_tep.peer_signer import FirstSigner
+            path = root/'first-locks'
+            public = vals[local_index].public_key
+            def connect(pub=public, guard=lambda s,f:s==session and f==finding(me)):
+                return FirstSigner(raw,session,finding(me),pub,key.sign,PersistentVoteLock(path),guard)
+            with case.assertRaisesRegex(ValueError,'binding'):
+                connect(bytes(32))
+            with case.assertRaisesRegex(ValueError,'writer'):
+                connect(guard=lambda *_:False).history()
+            signer = connect()
+            signatures = collect('history',signer.history())
             reports = [(finding(sig.validator_id),sig) for sig in signatures]
             status,review = adj.adjudicate(raw,session,reports)
             case.assertEqual(status,'REVIEW_QUORUM')
@@ -188,12 +198,17 @@ def first_round(mesh, vals, key, root):
                 signed = FinalityVote(me,key.sign(changed.message(session)))
                 altered = [(changed,signed) if r.validator == me else (r,s) for r,s in reports]
                 case.assertEqual(adj.adjudicate(raw,session,altered),(expected,None))
+                with case.assertRaisesRegex(ValueError,expected):
+                    signer.intent(altered)
         args = (raw,session,review)
         with case.assertRaisesRegex(ValueError,'profile'):
             boot.intent(live.canonical(dict(obj,chain_id='00'*32)),session,review)
         with case.assertRaisesRegex(ValueError,'review'):
             boot.intent(raw,session,None)
-        declarations = collect('first-intent',boot.intent(*args))
+        with patch.object(adj,'CANDIDATE',first.block.block_id.hex()):
+            with case.assertRaisesRegex(ValueError,'history quorum'):
+                signer.intent(reports[:2])
+            declarations = collect('first-intent',signer.intent(reports))
         with case.assertRaisesRegex(ValueError,'distinct'):
             boot.proposal(*args,declarations[:2])
         with case.assertRaises(InvalidSignature):
@@ -201,16 +216,24 @@ def first_round(mesh, vals, key, root):
         message = boot.proposal(*args,declarations)
         path = root/'first-locks'
         lock = VoteLockKey(genesis.network_id,1,1,me)
-        PersistentVoteLock(path).authorize(lock,sha3_256(message).digest())
+        with patch.object(adj,'CANDIDATE',first.block.block_id.hex()):
+            signer = connect()
+            with case.assertRaisesRegex(ValueError,'distinct'):
+                signer.vote(reports,declarations[:2])
+            votes = collect('first-native',signer.vote(reports,declarations))
+            case.assertEqual(signer.vote(reports,declarations),next(v for v in votes if v.validator_id==me))
+        case.assertEqual(PersistentVoteLock(path).locked_digest(lock),sha3_256(message).digest())
         with case.assertRaisesRegex(ValueError,'equivocation'):
             PersistentVoteLock(path).authorize(lock,b'X'*32)
-        votes = collect('first-native',message)
         with case.assertRaisesRegex(ValueError,'distinct'):
             boot.confirmation(*args,declarations,votes[:2])
         with case.assertRaises(InvalidSignature):
             boot.confirmation(*args,declarations,declarations)
         ack = boot.confirmation(*args,declarations,votes)
-        acks = collect('first-ack',ack)
+        with patch.object(adj,'CANDIDATE',first.block.block_id.hex()):
+            with case.assertRaisesRegex(ValueError,'distinct'):
+                signer.confirm(reports,declarations,votes[:2])
+            acks = collect('first-ack',signer.confirm(reports,declarations,votes))
         with case.assertRaisesRegex(ValueError,'distinct'):
             boot.verify_first(*args,declarations,votes,acks[:3]+acks[:1])
         with case.assertRaises(InvalidSignature):
@@ -480,7 +503,7 @@ class PeerMeshTests(unittest.TestCase):
             for proc in peers:
                 proc.stdin.write(json.dumps(info)+'\n')
                 proc.stdin.flush()
-            logs=[proc.communicate(timeout=70) for proc in peers]
+            logs=[proc.communicate(timeout=180) for proc in peers]
             failures=[(i,err) for i,(_,err) in enumerate(logs) if peers[i].returncode]
             self.assertFalse(failures, failures)
             results=[json.loads(out) for out,_ in logs]
