@@ -1,0 +1,13 @@
+[Unit]
+Description=Local G4 first-finality operator socket
+
+[Socket]
+ListenStream=/run/hb-g4.sock
+SocketMode=0600
+SocketUser=root
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

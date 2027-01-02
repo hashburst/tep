@@ -2,6 +2,9 @@ name: TEP live checkpoint transport contract
 on:
   pull_request:
     paths:
+      - "deploy/g4/**"
+      - "src/hashburst_tep/g4_service.py"
+      - "tests/test_g4_service.py"
       - "src/hashburst_tep/peer_signer.py"
       - "tests/test_peer_finality.py"
       - "src/hashburst_tep/mainnet_live.py"
@@ -9,7 +12,7 @@ on:
       - "tests/test_mainnet_live.py"
       - ".github/workflows/mainnet-live-checkpoint-ci.yml"
   push:
-    branches: [runtime/mainnet-live-checkpoint]
+    branches: [runtime/mainnet-live-checkpoint, main]
 permissions:
   contents: read
 jobs:
@@ -30,6 +33,7 @@ jobs:
           python -B -m unittest discover -s tests -p 'test_mainnet_live.py' -v
           python -B -m unittest discover -s tests -p 'test_mainnet_observer.py' -v
           python -B -m unittest discover -s tests -p 'test_peer_finality.py' -v
+          python -B -m unittest discover -s tests -p 'test_g4_service.py' -v
           echo TEP_SYNTHETIC_LIVE_CHECKPOINT_TRANSPORT=PASS
           echo TEP_LIVE_MAINNET_FEDERATION=NOT_TESTED
           echo PRODUCTION_ACTIVATION=NO
